@@ -429,22 +429,40 @@ if [[ ! -f "$FILENAME" ]]; then
     exit 0
 fi
 
-YARA_OUTPUT="$(
-    "${YARA_PATH}/yara" \
-        -w \
-        -r \
-        "$YARA_RULES" \
-        "$FILENAME" \
-        2>&1
-)"
+# Prefer the precompiled ruleset (-C): no per-scan compile, ~12x faster.
+COMPILED_RULES="${YARA_RULES%.yar}.yarc"
+if [[ -f "$COMPILED_RULES" ]]; then
+    RULES_ARG=(-C "$COMPILED_RULES")
+else
+    RULES_ARG=("$YARA_RULES")
+fi
 
+# stderr is kept OUT of YARA_OUTPUT on purpose. With 2>&1 a rule compile error
+# ("undefined identifier filename") lands in the output, the "non-empty output =
+# detection" check below reads it as a match, and EVERY scanned file is quarantined.
+# -d defines the external variables the signature-base rules need (THOR/Loki).
+YARA_ERR="$(mktemp)"
+YARA_OUTPUT="$(
+    "${YARA_PATH}/yara" -w -r \
+        -d filename="$(basename -- "$FILENAME")" \
+        -d filepath="$FILENAME" \
+        -d extension="${FILENAME##*.}" \
+        -d filetype="" -d owner="" \
+        "${RULES_ARG[@]}" "$FILENAME" 2>"$YARA_ERR"
+)"
 YARA_EXIT=$?
 
-if [[ "$YARA_EXIT" -gt 1 ]]; then
-    log "wazuh-yara: ERROR - YARA scan failed: ${FILENAME}"
-    log "wazuh-yara: ERROR - ${YARA_OUTPUT}"
+# yara exits 0 whether or not anything matched; ANY non-zero is a failed scan.
+if [[ "$YARA_EXIT" -ne 0 ]]; then
+    log "wazuh-yara: ERROR - YARA scan failed (rc=${YARA_EXIT}): ${FILENAME}"
+    log "wazuh-yara: ERROR - $(head -c 300 "$YARA_ERR" | tr '\n' ' ')"
+    rm -f "$YARA_ERR"
     exit 1
 fi
+rm -f "$YARA_ERR"
+
+# Only "<RULE> <path>" lines are detections; anything else is never acted on.
+YARA_OUTPUT="$(grep -E '^[A-Za-z_][A-Za-z0-9_]* ' <<< "$YARA_OUTPUT" || true)"
 
 # ==============================================================================
 # No Detection
