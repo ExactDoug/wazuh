@@ -381,6 +381,14 @@ if [[ ! -x "${YARA_PATH}/yara" ]]; then
     exit 1
 fi
 
+# Two installers lay rules out differently: the GitHub install.sh builds
+# rules/index.yar, the central server (10.3.11.48) installer writes
+# rules/yara_rules.yar. Accept the path the manager passed, else the known ones.
+if [[ ! -f "$YARA_RULES" ]]; then
+    for cand in /var/ossec/yara/rules/yara_rules.yar /var/ossec/yara/rules/index.yar; do
+        if [[ -f "$cand" ]]; then YARA_RULES="$cand"; break; fi
+    done
+fi
 if [[ ! -f "$YARA_RULES" ]]; then
     log "wazuh-yara: ERROR - YARA rules file not found: ${YARA_RULES}"
     exit 1
@@ -496,6 +504,17 @@ case "$FILENAME" in
         exit 0
         ;;
 esac
+
+# Critical platform paths are DETECT-ONLY (same list as the central server's
+# yara_detect_only.sh): moving a hypervisor/DB/container config breaks the host.
+for crit in /etc/pve /etc/ceph /etc/docker /etc/cloudstack /etc/mysql /etc/libvirt \
+            /etc/galera /usr/share/pve-manager /usr/lib/cloudstack-management; do
+    case "$FILENAME" in
+        "$crit"/*)
+            log "wazuh-yara: WARNING - Skipping Quarantine: critical path ${FILENAME}"
+            exit 0 ;;
+    esac
+done
 
 # ==============================================================================
 # QUARANTINE
