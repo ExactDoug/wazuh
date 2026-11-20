@@ -6,9 +6,10 @@
 .DESCRIPTION
     - Detect existing Wazuh Agent installation
     - Download and install Wazuh Agent MSI
-    - Enable Wazuh Remote Commands
-    - Backup local_internal_options.conf before modification
-    - Restart Wazuh service only when required
+    - Enable Remote Command options
+    - Backup configuration before modification
+    - Remove duplicate configuration entries
+    - Restart Wazuh Agent only when required
     - Verify configuration and service status
     - Maintain installation logs
 
@@ -30,23 +31,9 @@ $ErrorActionPreference = "Stop"
 
 $ServiceName = "WazuhSvc"
 $MsiPath = "$env:TEMP\wazuh-agent.msi"
+$MsiLogFile = "$env:TEMP\wazuh-agent-msi.log"
 
-# --------------------------------------------------
-# Logging
-# --------------------------------------------------
-
-function Write-Log {
-    param(
-        [string]$Message,
-        [string]$Level = "INFO"
-    )
-
-    $Time = Get-Date -Format "yyyy-MM-dd HH:mm:ss"
-    $LogEntry = "[$Time] [$Level] $Message"
-
-    Add-Content -Path $LogFile -Value $LogEntry
-    Write-Host $LogEntry
-}
+$script:ConfigChanged = $false
 
 # --------------------------------------------------
 # Administrator Check
@@ -63,7 +50,30 @@ if (-not $Principal.IsInRole(
 }
 
 # --------------------------------------------------
-# Find Existing Wazuh Installation
+# Logging
+# --------------------------------------------------
+
+$LogDirectory = Split-Path -Path $LogFile -Parent
+
+if ($LogDirectory -and -not (Test-Path -LiteralPath $LogDirectory)) {
+    New-Item -ItemType Directory -Path $LogDirectory -Force | Out-Null
+}
+
+function Write-Log {
+    param(
+        [string]$Message,
+        [string]$Level = "INFO"
+    )
+
+    $Time = Get-Date -Format "yyyy-MM-dd HH:mm:ss"
+    $Entry = "[$Time] [$Level] $Message"
+
+    Add-Content -LiteralPath $LogFile -Value $Entry
+    Write-Host $Entry
+}
+
+# --------------------------------------------------
+# Detect Wazuh Installation
 # --------------------------------------------------
 
 function Get-WazuhInstallInfo {
@@ -73,14 +83,14 @@ function Get-WazuhInstallInfo {
         "HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*"
     )
 
-    $Entries = foreach ($Path in $RegistryPaths) {
-        Get-ItemProperty -Path $Path -ErrorAction SilentlyContinue |
-            Where-Object {
-                $_.DisplayName -like "*Wazuh*Agent*"
-            }
-    }
-
-    $Entries = @($Entries)
+    $Entries = @(
+        foreach ($Path in $RegistryPaths) {
+            Get-ItemProperty -Path $Path -ErrorAction SilentlyContinue |
+                Where-Object {
+                    $_.DisplayName -like "*Wazuh*Agent*"
+                }
+        }
+    )
 
     $Service = Get-CimInstance Win32_Service `
         -Filter "Name='$ServiceName'" `
@@ -89,19 +99,43 @@ function Get-WazuhInstallInfo {
     $InstallDir = $null
 
     if ($Service -and $Service.PathName -match '^\s*"?(.+?\.exe)"?(?:\s|$)') {
-        $InstallDir = Split-Path $Matches[1] -Parent
-    }
 
-    if (-not $InstallDir -and $Entries.Count -gt 0) {
-        $InstallDir = $Entries[0].InstallLocation
+        $AgentExe = $Matches[1]
+
+        if (Test-Path -LiteralPath $AgentExe) {
+            $InstallDir = Split-Path -Path $AgentExe -Parent
+        }
     }
 
     if (-not $InstallDir) {
-        $InstallDir = Join-Path ${env:ProgramFiles(x86)} "ossec-agent"
+
+        $EntryWithLocation = $Entries |
+            Where-Object {
+                -not [string]::IsNullOrWhiteSpace($_.InstallLocation)
+            } |
+            Select-Object -First 1
+
+        if ($EntryWithLocation) {
+            $InstallDir = $EntryWithLocation.InstallLocation.Trim('"')
+        }
+    }
+
+    if (-not $InstallDir) {
+
+        $ProgramFilesX86 = [Environment]::GetEnvironmentVariable(
+            "ProgramFiles(x86)"
+        )
+
+        if ($ProgramFilesX86) {
+            $InstallDir = Join-Path $ProgramFilesX86 "ossec-agent"
+        }
+        else {
+            $InstallDir = Join-Path $env:ProgramFiles "ossec-agent"
+        }
     }
 
     [PSCustomObject]@{
-        Installed  = ($null -ne $Service -or $Entries.Count -gt 0)
+        Installed  = (($null -ne $Service) -or ($Entries.Count -gt 0))
         Service    = $Service
         InstallDir = $InstallDir
         Entries    = $Entries
@@ -109,7 +143,7 @@ function Get-WazuhInstallInfo {
 }
 
 # --------------------------------------------------
-# Uninstall Existing Agent
+# Remove Existing Wazuh Agent
 # --------------------------------------------------
 
 function Remove-ExistingWazuh {
@@ -129,23 +163,24 @@ function Remove-ExistingWazuh {
         Select-Object -First 1
 
     if (-not $Product) {
-        throw "Cannot identify Wazuh MSI ProductCode for safe removal."
+        throw "Cannot identify Wazuh MSI ProductCode."
     }
 
     $ProductCode = $Product.PSChildName
 
+    $Arguments = "/x $ProductCode /qn /norestart /l*v `"$MsiLogFile`""
+
     $Process = Start-Process msiexec.exe `
-        -ArgumentList @(
-            "/x"
-            $ProductCode
-            "/qn"
-            "/norestart"
-        ) `
+        -ArgumentList $Arguments `
         -Wait `
         -PassThru
 
     if ($Process.ExitCode -notin @(0, 3010)) {
         throw "Wazuh uninstall failed. Exit code: $($Process.ExitCode)"
+    }
+
+    if ($Process.ExitCode -eq 3010) {
+        Write-Log "Uninstall completed. Reboot required." "WARNING"
     }
 
     Write-Log "Existing Wazuh Agent removed."
@@ -154,7 +189,7 @@ function Remove-ExistingWazuh {
 }
 
 # --------------------------------------------------
-# Install Wazuh Agent
+# Download and Install Wazuh Agent
 # --------------------------------------------------
 
 function Install-WazuhAgent {
@@ -164,6 +199,10 @@ function Install-WazuhAgent {
     [Net.ServicePointManager]::SecurityProtocol = `
         [Net.ServicePointManager]::SecurityProtocol -bor `
         [Net.SecurityProtocolType]::Tls12
+
+    if (Test-Path $MsiPath) {
+        Remove-Item $MsiPath -Force
+    }
 
     Invoke-WebRequest `
         -Uri $WazuhVersionUrl `
@@ -182,13 +221,7 @@ function Install-WazuhAgent {
 
     Write-Log "Installing Wazuh Agent..."
 
-    $Arguments = @(
-        "/i"
-        "`"$MsiPath`""
-        "/qn"
-        "/norestart"
-        "WAZUH_MANAGER=`"$WazuhManager`""
-    )
+    $Arguments = "/i `"$MsiPath`" /qn /norestart WAZUH_MANAGER=`"$WazuhManager`" /l*v `"$MsiLogFile`""
 
     $Process = Start-Process msiexec.exe `
         -ArgumentList $Arguments `
@@ -200,7 +233,7 @@ function Install-WazuhAgent {
     }
 
     if ($Process.ExitCode -eq 3010) {
-        Write-Log "MSI installation requests a reboot." "WARNING"
+        Write-Log "Installation completed. Reboot required." "WARNING"
     }
 
     Write-Log "Wazuh Agent installation completed."
@@ -224,8 +257,12 @@ function Enable-WazuhRemoteCommands {
 
     Write-Log "Remote Command configuration: $ConfigFile"
 
-    if (-not (Test-Path $ConfigFile)) {
+    $ConfigExisted = Test-Path -LiteralPath $ConfigFile
+
+    if (-not $ConfigExisted) {
+
         New-Item -Path $ConfigFile -ItemType File -Force | Out-Null
+
         Write-Log "Created local_internal_options.conf"
     }
 
@@ -234,93 +271,107 @@ function Enable-WazuhRemoteCommands {
         "logcollector.remote_commands"  = "1"
     }
 
-    $Lines = [System.Collections.Generic.List[string]]::new()
+    $Lines = New-Object 'System.Collections.Generic.List[string]'
 
-    Get-Content -Path $ConfigFile | ForEach-Object {
-        $Lines.Add($_)
-    }
+    Get-Content -LiteralPath $ConfigFile -Encoding Default |
+        ForEach-Object {
+            $Lines.Add([string]$_)
+        }
 
     $Changed = $false
 
     foreach ($Key in $Options.Keys) {
 
         $Value = $Options[$Key]
+
         $Pattern = "^\s*$([regex]::Escape($Key))\s*="
 
-        $Matches = @()
+        # Use a separate variable to avoid PowerShell's
+        # automatic $Matches variable collision.
+
+        $MatchingIndices = New-Object 'System.Collections.Generic.List[int]'
 
         for ($i = 0; $i -lt $Lines.Count; $i++) {
+
             if ($Lines[$i] -match $Pattern) {
-                $Matches += $i
+                [void]$MatchingIndices.Add($i)
             }
         }
 
-        if ($Matches.Count -eq 0) {
+        if ($MatchingIndices.Count -eq 0) {
 
             $Lines.Add("$Key=$Value")
 
             Write-Log "Enabled: $Key=$Value"
 
             $Changed = $true
-
         }
         else {
 
-            $FirstIndex = $Matches[0]
+            $FirstIndex = $MatchingIndices[0]
+            $ExpectedLine = "$Key=$Value"
 
-            if ($Lines[$FirstIndex] -ne "$Key=$Value") {
+            if ($Lines[$FirstIndex] -ne $ExpectedLine) {
 
-                $Lines[$FirstIndex] = "$Key=$Value"
+                $Lines[$FirstIndex] = $ExpectedLine
 
                 Write-Log "Updated: $Key=$Value"
 
                 $Changed = $true
-
             }
+            else {
 
-            # Remove duplicate active entries
-            if ($Matches.Count -gt 1) {
-
-                foreach ($Index in ($Matches | Sort-Object -Descending | Select-Object -Skip 1)) {
-                    $Lines.RemoveAt($Index)
-                    $Changed = $true
-                }
-
-                Write-Log "Removed duplicate entries: $Key"
-            }
-
-            if (-not $Changed) {
                 Write-Log "Already enabled: $Key"
+            }
+
+            # Remove duplicate entries without deleting
+            # the first valid configuration entry.
+
+            for ($j = $MatchingIndices.Count - 1; $j -ge 1; $j--) {
+
+                $DuplicateIndex = $MatchingIndices[$j]
+
+                $Lines.RemoveAt($DuplicateIndex)
+
+                Write-Log "Removed duplicate: $Key"
+
+                $Changed = $true
             }
         }
     }
 
     if ($Changed) {
 
-        # Backup original configuration
-        $BackupFile = "$ConfigFile.bak-$(Get-Date -Format 'yyyyMMdd-HHmmss')"
+        if ($ConfigExisted) {
 
-        Copy-Item -Path $ConfigFile -Destination $BackupFile -Force
+            $BackupFile = "$ConfigFile.bak-$(Get-Date -Format 'yyyyMMdd-HHmmssfff')"
 
-        Write-Log "Configuration backup: $BackupFile"
+            Copy-Item `
+                -LiteralPath $ConfigFile `
+                -Destination $BackupFile `
+                -Force
 
-        # Write updated configuration
+            Write-Log "Configuration backup: $BackupFile"
+        }
+
         $TempFile = "$ConfigFile.tmp"
 
-        $Lines | Set-Content -Path $TempFile -Encoding ASCII
+        $Lines.ToArray() |
+            Set-Content -LiteralPath $TempFile -Encoding Default
 
-        Move-Item -Path $TempFile -Destination $ConfigFile -Force
+        Move-Item `
+            -LiteralPath $TempFile `
+            -Destination $ConfigFile `
+            -Force
 
         Write-Log "Remote Command configuration saved."
-
     }
     else {
 
         Write-Log "Remote Command configuration already correct."
-
     }
 
-    return $Changed
+    return [bool]$Changed
 }
 
 # --------------------------------------------------
@@ -334,10 +385,10 @@ function Verify-WazuhConfiguration {
     $ConfigFile = Join-Path $Info.InstallDir "local_internal_options.conf"
 
     if (-not (Test-Path $ConfigFile)) {
-        throw "Remote Command configuration file missing."
+        throw "Configuration file missing."
     }
 
-    $Content = Get-Content $ConfigFile -Raw
+    $Content = Get-Content -LiteralPath $ConfigFile
 
     $Required = @(
         "wazuh_command.remote_commands"
@@ -346,10 +397,16 @@ function Verify-WazuhConfiguration {
 
     foreach ($Key in $Required) {
 
-        $Pattern = "(?m)^\s*$([regex]::Escape($Key))\s*=\s*1\s*$"
+        $Pattern = "^\s*$([regex]::Escape($Key))\s*=\s*1\s*$"
 
-        if ($Content -notmatch $Pattern) {
-            throw "Verification failed: $Key is not enabled."
+        $ValidEntries = @(
+            $Content | Where-Object {
+                $_ -match $Pattern
+            }
+        )
+
+        if ($ValidEntries.Count -ne 1) {
+            throw "Verification failed: $Key is not correctly enabled."
         }
 
         Write-Log "Verified: $Key=1"
@@ -357,7 +414,7 @@ function Verify-WazuhConfiguration {
 }
 
 # --------------------------------------------------
-# Start / Restart Wazuh Service
+# Start / Restart Wazuh Agent
 # --------------------------------------------------
 
 function Start-WazuhAgent {
@@ -372,27 +429,30 @@ function Start-WazuhAgent {
 
         if ($script:ConfigChanged) {
 
-            Write-Log "Restarting Wazuh Agent to apply configuration..."
+            Write-Log "Restarting Wazuh Agent..."
 
             Restart-Service -Name $ServiceName -Force
-
         }
         else {
 
             Write-Log "Wazuh Agent already running. Restart not required."
-
         }
-
     }
     else {
 
         Write-Log "Starting Wazuh Agent..."
 
         Start-Service -Name $ServiceName
-
     }
 
     $Service = Get-Service -Name $ServiceName
+
+    $Service.WaitForStatus(
+        [System.ServiceProcess.ServiceControllerStatus]::Running,
+        [TimeSpan]::FromSeconds(30)
+    )
+
+    $Service.Refresh()
 
     if ($Service.Status -ne "Running") {
         throw "Wazuh Agent failed to start."
@@ -409,11 +469,11 @@ try {
 
     Write-Log "============================================"
     Write-Log "Wazuh Production Installer Started"
+    Write-Log "Manager: $WazuhManager"
     Write-Log "============================================"
 
     $Info = Get-WazuhInstallInfo
 
-    # Existing installation
     if ($Info.Installed) {
 
         if ($ForceReinstall) {
@@ -423,36 +483,36 @@ try {
             Remove-ExistingWazuh
 
             Install-WazuhAgent
-
         }
         else {
 
             Write-Log "Wazuh Agent already installed."
             Write-Log "Skipping MSI installation."
-
         }
-
     }
     else {
 
         Write-Log "Wazuh Agent not found."
 
         Install-WazuhAgent
-
     }
 
     # Enable Remote Commands
+
     Write-Log "Configuring Wazuh Remote Commands..."
 
     $script:ConfigChanged = Enable-WazuhRemoteCommands
 
     # Verify
+
     Verify-WazuhConfiguration
 
-    # Start / Restart service
+    # Start / Restart
+
     Start-WazuhAgent
 
-    # Final status
+    # Final Status
+
     Write-Log "============================================"
     Write-Log "INSTALLATION SUCCESSFUL"
     Write-Log "Remote Commands: ENABLED"
@@ -460,14 +520,11 @@ try {
     Write-Log "============================================"
 
     exit 0
-
 }
 catch {
 
     Write-Log "ERROR: $($_.Exception.Message)" "ERROR"
-
     Write-Log "INSTALLATION FAILED" "ERROR"
 
     exit 1
-
 }
