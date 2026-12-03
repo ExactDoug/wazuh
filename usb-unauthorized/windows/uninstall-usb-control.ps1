@@ -22,10 +22,17 @@ function Get-UsbPath($Root, $Section) {
 function Test-UsbMatch($Current,$Kind,$Value) {
     return ($null -ne $Current -and $Current.Kind -eq $Kind -and $Current.Value -ceq $Value)
 }
-function Set-NewUsbValue($Path,$Name,$Kind,$Value) {
+function Ensure-UsbRegistryKey($Path) {
+    if (Test-Path -LiteralPath $Path -ErrorAction Stop) { return }
+    $parent = Split-Path -Path $Path -Parent
+    if (-not $parent -or $parent -eq $Path) { throw "Missing registry parent: $Path" }
+    Ensure-UsbRegistryKey $parent
     if (-not (Test-Path -LiteralPath $Path -ErrorAction Stop)) {
         New-Item -Path $Path -ErrorAction Stop | Out-Null
     }
+}
+function Set-NewUsbValue($Path,$Name,$Kind,$Value) {
+    Ensure-UsbRegistryKey $Path
     if (Get-UsbValue $Path $Name) { throw "Existing value preserved: $Path\$Name" }
     New-ItemProperty -LiteralPath $Path -Name $Name -PropertyType $Kind -Value $Value -ErrorAction Stop | Out-Null
     if (-not (Test-UsbMatch (Get-UsbValue $Path $Name) $Kind $Value)) { throw "Write verification failed: $Path\$Name" }
@@ -53,7 +60,7 @@ function Read-UsbJournal($Journal) {
     return $state
 }
 function Save-UsbJournal($Journal,$State) {
-    if (-not (Test-Path -LiteralPath $Journal -ErrorAction Stop)) { New-Item -Path $Journal -ErrorAction Stop | Out-Null }
+    Ensure-UsbRegistryKey $Journal
     $json = ConvertTo-Json -InputObject $State -Depth 6 -Compress -ErrorAction Stop
     New-ItemProperty -LiteralPath $Journal -Name Ownership -PropertyType String -Value $json -Force -ErrorAction Stop | Out-Null
     if ((Get-UsbValue $Journal 'Ownership').Value -cne $json) { throw 'Ownership journal readback failed' }
@@ -90,6 +97,7 @@ function Remove-OwnedUsbValue($Root,$Journal,$State,$Entry) {
     $path = Get-UsbPath $Root $Entry.Section
     $current = Get-UsbValue $path $Entry.Name
     if ($current) {
+        if ($Entry.Pending) { throw "Pending write has uncertain ownership: $path\$($Entry.Name)" }
         if (-not (Test-UsbMatch $current $Entry.Kind $Entry.Value)) { throw "Ownership conflict; preserving changed value: $path\$($Entry.Name)" }
         Remove-ItemProperty -LiteralPath $path -Name $Entry.Name -ErrorAction Stop
         if (Get-UsbValue $path $Entry.Name) { throw "Removal verification failed: $path\$($Entry.Name)" }
@@ -117,8 +125,7 @@ function Sync-OwnedUsbPolicy($Root,$Journal,$State,[string[]]$Allowed) {
             if ($entry.Pending -and -not $current) { Remove-OwnedUsbValue $Root $Journal $State $entry }
             else { throw "Ownership conflict: $($entry.Section)\$($entry.Name)" }
         } elseif ($entry.Pending) {
-            $entry.Pending = $false
-            Save-UsbJournal $Journal $State
+            throw "Pending write has uncertain ownership: $($entry.Section)\$($entry.Name)"
         }
     }
     $flags = @('DenyDeviceIDs','DenyDeviceIDsRetroactive','AllowDenyLayered','AllowInstanceIDs')
