@@ -164,6 +164,13 @@ function Undo-OwnedUsbPolicy($Root,$Journal,$State) {
 $mutex = New-Object System.Threading.Mutex($false, 'Global\WazuhUsbSyncV3')
 $locked = $false
 try {
+    try { $locked = $mutex.WaitOne(30000) }
+    catch [System.Threading.AbandonedMutexException] { $locked = $true }
+    if (-not $locked) { throw 'USB synchronization still running; retry cleanup' }
+    $state = Read-UsbJournal $journal
+    if (-not $state) { throw 'No ownership journal; policies and legacy files preserved. Manual review required.' }
+    $state.Active = $false
+    Save-UsbJournal $journal $state
     foreach ($name in @('Wazuh USB Sync v3','Wazuh USB Sync v3 OnPlug')) {
         $task = Get-ScheduledTask -TaskName $name -ErrorAction SilentlyContinue
         if ($task) {
@@ -171,11 +178,6 @@ try {
             Unregister-ScheduledTask -InputObject $task -Confirm:$false -ErrorAction Stop
         }
     }
-    try { $locked = $mutex.WaitOne(30000) }
-    catch [System.Threading.AbandonedMutexException] { $locked = $true }
-    if (-not $locked) { throw 'USB synchronization still running; retry cleanup' }
-    $state = Read-UsbJournal $journal
-    if (-not $state) { throw 'No ownership journal; policies and legacy files preserved. Manual review required.' }
     $result = Undo-OwnedUsbPolicy $regPath $journal $state
     foreach ($message in $result.Errors) { Write-Warning $message }
     & gpupdate.exe /target:computer /force | Out-Null
