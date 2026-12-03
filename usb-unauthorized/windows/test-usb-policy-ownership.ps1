@@ -1,0 +1,107 @@
+# Run on Windows PowerShell 5.1 or PowerShell 7 for Windows.
+# Uses a disposable HKCU registry subtree, never the actual device policy.
+$ErrorActionPreference = 'Stop'
+$installer = Join-Path $PSScriptRoot 'hybrid_sync_usb.ps1'
+$uninstaller = Join-Path $PSScriptRoot 'uninstall-usb-control.ps1'
+foreach ($file in @($installer,$uninstaller,$PSCommandPath)) {
+    $tokens = $null; $errors = $null
+    $null = [System.Management.Automation.Language.Parser]::ParseFile($file,[ref]$tokens,[ref]$errors)
+    if ($errors.Count) { throw "Parse errors in $file : $errors" }
+}
+$pattern = '(?ms)^# BEGIN USB_POLICY_OWNERSHIP_V1\r?\n.*?^# END USB_POLICY_OWNERSHIP_V1'
+$first = [regex]::Match((Get-Content -LiteralPath $installer -Raw),$pattern)
+$second = [regex]::Match((Get-Content -LiteralPath $uninstaller -Raw),$pattern)
+if (-not $first.Success -or -not $second.Success -or $first.Value -cne $second.Value) {
+    throw 'Ownership helper blocks differ'
+}
+. ([scriptblock]::Create($first.Value))
+
+function Assert-True($Condition,[string]$Message) {
+    if (-not $Condition) { throw "Assertion failed: $Message" }
+}
+function New-State { [pscustomobject]@{Version=1; Active=$true; Entries=@()} }
+function Assert-Throws([scriptblock]$Action,[string]$Message) {
+    $threw = $false
+    try { & $Action } catch { $threw = $true }
+    Assert-True $threw $Message
+}
+$base = "HKCU:\Software\WazuhUsbOwnershipTest-$([guid]::NewGuid())"
+$flags = @('DenyDeviceIDs','DenyDeviceIDsRetroactive','AllowDenyLayered','AllowInstanceIDs')
+$idA = 'USB\VID_0781&PID_556B\SERIAL_A'
+$idB = 'USB\VID_0781&PID_556B\SERIAL_B'
+$idC = 'USB\VID_0781&PID_556B\SERIAL_C'
+try {
+    # Fresh installation, re-sync, revocation, uninstall and repeated uninstall.
+    $root = "$base\fresh\Restrictions"; $journal = "$base\fresh\Journal"
+    $state = New-State
+    Sync-OwnedUsbPolicy $root $journal $state @($idA,$idB)
+    Assert-True (@($state.Entries).Count -eq 7) 'four flags, one deny and two allows owned'
+    $state = Read-UsbJournal $journal
+    Sync-OwnedUsbPolicy $root $journal $state @($idB)
+    Assert-True (@($state.Entries).Count -eq 6) 'only obsolete owned allow removed'
+    $result = Undo-OwnedUsbPolicy $root $journal $state
+    Assert-True ($result.Errors.Count -eq 0) 'fresh uninstall succeeds'
+    Assert-True (@($state.Entries).Count -eq 0) 'no remaining owned entries'
+    Assert-True (-not (Get-UsbValue $root 'AllowDenyLayered')) 'created flag removed'
+    $state = Read-UsbJournal $journal
+    Assert-True (-not $state.Active) 'inactive journal persisted'
+    Assert-Throws { Sync-OwnedUsbPolicy $root $journal $state @($idA) } 'inactive sync refused'
+    $result = Undo-OwnedUsbPolicy $root $journal $state
+    Assert-True ($result.Errors.Count -eq 0) 'repeat uninstall succeeds'
+
+    # Existing compatible flags and mixed lists must survive.
+    $root = "$base\mixed\Restrictions"; $journal = "$base\mixed\Journal"
+    foreach ($flag in $flags) { Set-NewUsbValue $root $flag 'DWord' 1 }
+    Set-NewUsbValue $root 'DenyUnspecified' 'DWord' 1
+    Set-NewUsbValue "$root\DenyDeviceIDs" '1' 'String' 'USB\Class_03'
+    Set-NewUsbValue "$root\AllowInstanceIDs" '1' 'String' $idC
+    $state = New-State
+    Sync-OwnedUsbPolicy $root $journal $state @($idA,$idC)
+    Assert-True (@($state.Entries).Count -eq 2) 'borrow existing flags and matching allow'
+    Sync-OwnedUsbPolicy $root $journal $state @($idB)
+    Assert-True ((Get-UsbValue "$root\AllowInstanceIDs" '1').Value -eq $idC) 'foreign allow survives sync'
+    $result = Undo-OwnedUsbPolicy $root $journal $state
+    Assert-True ($result.Errors.Count -eq 0) 'mixed policy cleanup succeeds'
+    Assert-True ((Get-UsbValue "$root\DenyDeviceIDs" '1').Value -eq 'USB\Class_03') 'foreign deny retained'
+    Assert-True ((Get-UsbValue $root 'DenyUnspecified').Value -eq 1) 'foreign root policy retained'
+    Assert-True ((Get-UsbValue "$root\AllowInstanceIDs" '1').Value -eq $idC) 'foreign allow retained'
+    foreach ($flag in $flags) { Assert-True ((Get-UsbValue $root $flag).Value -eq 1) "borrowed flag retained: $flag" }
+
+    # Existing disabled flag cannot be safely changed or restored by guessing.
+    $root = "$base\conflict\Restrictions"; $journal = "$base\conflict\Journal"
+    Set-NewUsbValue $root 'AllowDenyLayered' 'DWord' 0
+    $state = New-State
+    Assert-Throws { Sync-OwnedUsbPolicy $root $journal $state @($idA) } 'conflicting flag refused'
+    Assert-True ((Get-UsbValue $root 'AllowDenyLayered').Value -eq 0) 'existing flag unchanged'
+    Assert-True (-not (Get-UsbValue "$root\DenyDeviceIDs" '1')) 'no partial deny on preflight conflict'
+
+    # Changed list entry and newly added foreign policy must not be removed.
+    $root = "$base\changed\Restrictions"; $journal = "$base\changed\Journal"
+    $state = New-State
+    Sync-OwnedUsbPolicy $root $journal $state @($idA)
+    Set-ItemProperty -LiteralPath "$root\AllowInstanceIDs" -Name '1' -Value $idC
+    Set-NewUsbValue "$root\DenyDeviceIDs" '2' 'String' 'USB\Class_03'
+    $result = Undo-OwnedUsbPolicy $root $journal $state
+    Assert-True ($result.Errors.Count -gt 0) 'ownership conflict reported'
+    Assert-True ((Get-UsbValue "$root\AllowInstanceIDs" '1').Value -eq $idC) 'changed entry preserved'
+    Assert-True ((Get-UsbValue "$root\DenyDeviceIDs" '2').Value -eq 'USB\Class_03') 'new foreign deny preserved'
+    Assert-True ((Get-UsbValue $root 'DenyDeviceIDs').Value -eq 1) 'shared enabling flag preserved'
+    Assert-True (@((Read-UsbJournal $journal).Entries).Count -gt 0) 'unresolved ownership retained'
+
+    # Missing/corrupt journal and uncertain interrupted write.
+    $root = "$base\unknown\Restrictions"; $journal = "$base\unknown\Journal"
+    Assert-True ($null -eq (Read-UsbJournal $journal)) 'missing journal detected'
+    $state = New-State
+    $state.Entries = @([pscustomobject]@{Section='DenyDeviceIDs'; Name='1'; Kind='String'; Value='USB\Class_08'; Pending=$true})
+    Save-UsbJournal $journal $state
+    Set-NewUsbValue "$root\DenyDeviceIDs" '1' 'String' 'USB\Class_08'
+    Assert-Throws { Sync-OwnedUsbPolicy $root $journal $state @() } 'ambiguous pending write refused'
+    $result = Undo-OwnedUsbPolicy $root $journal $state
+    Assert-True ($result.Errors.Count -gt 0) 'ambiguous uninstall reported'
+    Assert-True ((Get-UsbValue "$root\DenyDeviceIDs" '1').Value -eq 'USB\Class_08') 'uncertain value preserved'
+    Set-ItemProperty -LiteralPath $journal -Name Ownership -Value '{"Version":999}'
+    Assert-Throws { Read-UsbJournal $journal } 'invalid metadata rejected'
+    Write-Host 'PASS: ownership regression tests' -ForegroundColor Green
+} finally {
+    if (Test-Path -LiteralPath $base) { Remove-Item -LiteralPath $base -Recurse -Force }
+}
