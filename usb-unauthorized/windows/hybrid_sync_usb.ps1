@@ -273,7 +273,9 @@ function Test-IsAdmin {
 # ============================================================================
 # MODE DETECTION - installed copy runs the engine, any other copy installs it
 # ============================================================================
-$amInstalledCopy = $PSCommandPath -and ($PSCommandPath -ieq $installPath)
+$arPath = 'C:\Program Files (x86)\ossec-agent\active-response\bin\hybrid_sync_usb.ps1'
+$amInstalledCopy = $PSCommandPath -and ($PSCommandPath -ieq $installPath -or $PSCommandPath -ieq $arPath)
+if ($PSCommandPath -ieq $arPath -and $ActivatePolicy) { throw 'Active Response cannot activate policy' }
 
 if (-not $amInstalledCopy) {
 
@@ -394,28 +396,11 @@ if (-not $amInstalledCopy) {
 $mutex = New-Object System.Threading.Mutex($false, 'Global\WazuhUsbSyncV3')
 $gotMutex = $false
 try { $gotMutex = $mutex.WaitOne(30000) } catch [System.Threading.AbandonedMutexException] { $gotMutex = $true }
-if (-not $gotMutex) { Write-Log "another sync is still running after 30s - skipping this trigger"; exit 0 }
+if (-not $gotMutex) { Write-Log "another sync is still running after 30s - skipping this trigger"; $mutex.Dispose(); exit 1 }
 
 try {
 
 if (-not (Test-Path $workDir)) { New-Item -ItemType Directory -Path $workDir -Force | Out-Null }
-
-# ---- central self-update from the manager-pushed shared copy ----
-# Only ever runs in sync mode, so it can never overwrite the copy you launched
-# the install from (e.g. the one on your Desktop).
-try {
-    if (Test-Path $sharedSelf) {
-        if ((Get-Content -LiteralPath $sharedSelf -Raw -ErrorAction Stop) -notmatch '(?m)^# BEGIN USB_POLICY_OWNERSHIP_V1\s*$') {
-            throw 'Refusing shared engine without ownership-aware policy support'
-        }
-        $newHash = (Get-FileHash -Path $sharedSelf -Algorithm SHA256).Hash
-        $curHash = (Get-FileHash -Path $installPath -Algorithm SHA256).Hash
-        if ($newHash -ne $curHash) {
-            Copy-Item -Path $sharedSelf -Destination $installPath -Force
-            Write-Log "self-updated from manager-pushed shared copy (takes effect next run)"
-        }
-    }
-} catch { Write-Log "self-update check failed: $($_.Exception.Message)" }
 
 try {
     $policyState = Read-UsbJournal $journal
@@ -431,6 +416,23 @@ try {
         Save-UsbJournal $journal $policyState
     }
 } catch { Write-Log "POLICY NOT APPLIED: $($_.Exception.Message)"; exit 1 }
+
+# ---- central self-update from the manager-pushed shared copy ----
+# Only ever runs in sync mode, so it can never overwrite the copy you launched
+# the install from (e.g. the one on your Desktop).
+try {
+    if (($PSCommandPath -ieq $installPath) -and (Test-Path $sharedSelf)) {
+        if ((Get-Content -LiteralPath $sharedSelf -Raw -ErrorAction Stop) -notmatch '(?m)^# BEGIN USB_POLICY_OWNERSHIP_V1\s*$') {
+            throw 'Refusing shared engine without ownership-aware policy support'
+        }
+        $newHash = (Get-FileHash -Path $sharedSelf -Algorithm SHA256).Hash
+        $curHash = (Get-FileHash -Path $installPath -Algorithm SHA256).Hash
+        if ($newHash -ne $curHash) {
+            Copy-Item -Path $sharedSelf -Destination $installPath -Force
+            Write-Log "self-updated from manager-pushed shared copy (takes effect next run)"
+        }
+    }
+} catch { Write-Log "self-update check failed: $($_.Exception.Message)" }
 
 # ---- read whitelist (FAIL-SECURE: missing file = allow nothing) ----
 if (Test-Path $whitelistFile) {
@@ -525,7 +527,7 @@ try {
     $foreign = @(Get-ForeignUsbPolicy $regPath $policyState)
     if ($foreign.Count -gt 0) {
         Write-Log "WARNING: foreign device policy preserved ($($foreign -join ', ')); skipping automatic devnode removal to avoid interfering with it. Effective access may differ."
-        exit 0
+        exit 1
     }
 } catch { Write-Log "POLICY NOT VERIFIED: $($_.Exception.Message)"; exit 1 }
 
