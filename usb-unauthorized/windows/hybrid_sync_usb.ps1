@@ -6,7 +6,7 @@
 #
 # It detects where it is running from and picks a mode automatically:
 #   INSTALL MODE - when run from anywhere EXCEPT its install path. Removes any
-#                  old v1/v2 install, repairs devices v2 wrongly disabled,
+#                  owned tasks only; refuses untracked legacy installations,
 #                  copies itself to C:\ProgramData\WazuhUsbSync, registers the
 #                  two scheduled tasks, runs the first sync, prints verification.
 #   SYNC MODE    - when run FROM the install path (i.e. by the scheduled tasks,
@@ -53,6 +53,168 @@
 # CENTRAL UPDATE: if the manager pushes a newer copy of this script to the
 # shared folder, a sync-mode run copies it over the installed one; the new
 # version runs from the next trigger. No GitHub, no reinstall.
+
+param([switch]$ActivatePolicy)
+
+$journal = "HKLM:\SOFTWARE\WazuhUsbSync"
+$regPath = "HKLM:\SOFTWARE\Policies\Microsoft\Windows\DeviceInstall\Restrictions"
+
+# BEGIN USB_POLICY_OWNERSHIP_V1
+# Identical in install/sync and uninstall; no extra deployment dependency.
+function Get-UsbValue($Path, $Name) {
+    if (Test-Path -LiteralPath $Path -ErrorAction Stop) {
+        $key = Get-Item -LiteralPath $Path -ErrorAction Stop
+        if ($key.GetValueNames() -contains $Name) {
+            return [pscustomobject]@{Kind=$key.GetValueKind($Name).ToString(); Value=$key.GetValue($Name)}
+        }
+    }
+}
+function Get-UsbPath($Root, $Section) {
+    if ($Section -eq 'Root') { return $Root }
+    if ($Section -in @('DenyDeviceIDs','AllowInstanceIDs')) { return "$Root\$Section" }
+    throw "Unknown policy section $Section"
+}
+function Test-UsbMatch($Current,$Kind,$Value) {
+    return ($null -ne $Current -and $Current.Kind -eq $Kind -and $Current.Value -ceq $Value)
+}
+function Set-NewUsbValue($Path,$Name,$Kind,$Value) {
+    if (-not (Test-Path -LiteralPath $Path -ErrorAction Stop)) {
+        New-Item -Path $Path -ErrorAction Stop | Out-Null
+    }
+    if (Get-UsbValue $Path $Name) { throw "Existing value preserved: $Path\$Name" }
+    New-ItemProperty -LiteralPath $Path -Name $Name -PropertyType $Kind -Value $Value -ErrorAction Stop | Out-Null
+    if (-not (Test-UsbMatch (Get-UsbValue $Path $Name) $Kind $Value)) { throw "Write verification failed: $Path\$Name" }
+}
+function Read-UsbJournal($Journal) {
+    $raw = Get-UsbValue $Journal 'Ownership'
+    if (-not $raw) { return $null }
+    if ($raw.Kind -ne 'String') { throw 'Invalid USB policy ownership journal type' }
+    $state = ConvertFrom-Json -InputObject $raw.Value -ErrorAction Stop
+    if ($state.Version -ne 1 -or $state.Active -isnot [bool] -or $null -eq $state.Entries) { throw 'Invalid ownership journal schema' }
+    $seen = @{}
+    foreach ($e in @($state.Entries)) {
+        $id = "$($e.Section)|$($e.Name)"
+        if ($seen.ContainsKey($id) -or $e.Pending -isnot [bool]) { throw "Invalid ownership record: $id" }
+        $seen[$id] = $true
+        if ($e.Section -eq 'Root') {
+            if ($e.Name -notin @('AllowDenyLayered','DenyDeviceIDs','DenyDeviceIDsRetroactive','AllowInstanceIDs') -or
+                $e.Kind -ne 'DWord' -or $e.Value -ne 1) { throw "Invalid flag record: $id" }
+        } elseif ($e.Section -in @('DenyDeviceIDs','AllowInstanceIDs')) {
+            if ($e.Name -notmatch '^[1-9][0-9]*$' -or $e.Kind -ne 'String' -or $e.Value -isnot [string] -or
+                ($e.Section -eq 'DenyDeviceIDs' -and $e.Value -ine 'USB\Class_08') -or
+                ($e.Section -eq 'AllowInstanceIDs' -and $e.Value -notmatch '^USB\\VID_[0-9A-F]{4}&PID_[0-9A-F]{4}(&MI_[0-9A-F]{2})?\\.+$')) { throw "Invalid list record: $id" }
+        } else { throw "Invalid section: $id" }
+    }
+    return $state
+}
+function Save-UsbJournal($Journal,$State) {
+    if (-not (Test-Path -LiteralPath $Journal -ErrorAction Stop)) { New-Item -Path $Journal -ErrorAction Stop | Out-Null }
+    $json = ConvertTo-Json -InputObject $State -Depth 6 -Compress -ErrorAction Stop
+    New-ItemProperty -LiteralPath $Journal -Name Ownership -PropertyType String -Value $json -Force -ErrorAction Stop | Out-Null
+    if ((Get-UsbValue $Journal 'Ownership').Value -cne $json) { throw 'Ownership journal readback failed' }
+}
+function Find-UsbOwner($State,$Section,$Name) {
+    $State.Entries | Where-Object { $_.Section -eq $Section -and $_.Name -eq $Name } | Select-Object -First 1
+}
+function Get-ForeignUsbPolicy($Root,$State) {
+    foreach ($section in @('Root','DenyDeviceIDs','AllowInstanceIDs')) {
+        $path = Get-UsbPath $Root $section
+        if (-not (Test-Path -LiteralPath $path -ErrorAction Stop)) { continue }
+        foreach ($name in (Get-Item -LiteralPath $path -ErrorAction Stop).GetValueNames()) {
+            $owner = Find-UsbOwner $State $section $name
+            if (-not $owner -or -not (Test-UsbMatch (Get-UsbValue $path $name) $owner.Kind $owner.Value)) { "$section\$name" }
+        }
+        foreach ($child in @(Get-ChildItem -LiteralPath $path -ErrorAction Stop)) {
+            if ($section -ne 'Root' -or $child.PSChildName -notin @('DenyDeviceIDs','AllowInstanceIDs')) { "$section\$($child.PSChildName)" }
+        }
+    }
+}
+function Add-OwnedUsbValue($Root,$Journal,$State,$Section,$Name,$Kind,$Value) {
+    $path = Get-UsbPath $Root $Section
+    $current = Get-UsbValue $path $Name
+    if (Test-UsbMatch $current $Kind $Value) { return } # borrow; never claim an existing value
+    if ($current -or (Find-UsbOwner $State $Section $Name)) { throw "Policy conflict: $path\$Name" }
+    $entry = [pscustomobject]@{Section=$Section; Name=$Name; Kind=$Kind; Value=$Value; Pending=$true}
+    $State.Entries = @($State.Entries) + $entry
+    Save-UsbJournal $Journal $State
+    Set-NewUsbValue $path $Name $Kind $Value
+    $entry.Pending = $false
+    Save-UsbJournal $Journal $State
+}
+function Remove-OwnedUsbValue($Root,$Journal,$State,$Entry) {
+    $path = Get-UsbPath $Root $Entry.Section
+    $current = Get-UsbValue $path $Entry.Name
+    if ($current) {
+        if (-not (Test-UsbMatch $current $Entry.Kind $Entry.Value)) { throw "Ownership conflict; preserving changed value: $path\$($Entry.Name)" }
+        Remove-ItemProperty -LiteralPath $path -Name $Entry.Name -ErrorAction Stop
+        if (Get-UsbValue $path $Entry.Name) { throw "Removal verification failed: $path\$($Entry.Name)" }
+    }
+    $State.Entries = @($State.Entries | Where-Object { $_.Section -ne $Entry.Section -or $_.Name -ne $Entry.Name })
+    Save-UsbJournal $Journal $State
+}
+function Add-UsbListItem($Root,$Journal,$State,$Section,[string]$Value) {
+    $path = Get-UsbPath $Root $Section
+    $names = @()
+    if (Test-Path -LiteralPath $path -ErrorAction Stop) { $names = @((Get-Item -LiteralPath $path -ErrorAction Stop).GetValueNames()) }
+    foreach ($name in $names) {
+        $v = Get-UsbValue $path $name
+        if ($v.Kind -eq 'String' -and $v.Value -ieq $Value) { return }
+    }
+    $i = 1
+    while ($names -contains [string]$i) { $i++ }
+    Add-OwnedUsbValue $Root $Journal $State $Section ([string]$i) 'String' $Value
+}
+function Sync-OwnedUsbPolicy($Root,$Journal,$State,[string[]]$Allowed) {
+    if (-not $State.Active) { throw 'Inactive ownership journal; explicit installation required' }
+    foreach ($entry in @($State.Entries)) {
+        $current = Get-UsbValue (Get-UsbPath $Root $entry.Section) $entry.Name
+        if (-not (Test-UsbMatch $current $entry.Kind $entry.Value)) {
+            if ($entry.Pending -and -not $current) { Remove-OwnedUsbValue $Root $Journal $State $entry }
+            else { throw "Ownership conflict: $($entry.Section)\$($entry.Name)" }
+        } elseif ($entry.Pending) {
+            $entry.Pending = $false
+            Save-UsbJournal $Journal $State
+        }
+    }
+    $flags = @('DenyDeviceIDs','DenyDeviceIDsRetroactive','AllowDenyLayered','AllowInstanceIDs')
+    $foreign = @(Get-ForeignUsbPolicy $Root $State)
+    foreach ($flag in $flags) {
+        $current = Get-UsbValue $Root $flag
+        if ($current -and -not (Test-UsbMatch $current 'DWord' 1)) { throw "Conflicting existing shared flag: $flag" }
+        if (-not $current -and $foreign.Count -gt 0) { throw "Cannot enable shared flag $flag with existing foreign policies: $($foreign -join ', ')" }
+    }
+    foreach ($id in @($Allowed)) {
+        if ($id -notmatch '^USB\\VID_[0-9A-F]{4}&PID_[0-9A-F]{4}(&MI_[0-9A-F]{2})?\\.+$') { throw "Invalid instance ID: $id" }
+    }
+    Add-UsbListItem $Root $Journal $State 'DenyDeviceIDs' 'USB\Class_08'
+    foreach ($flag in $flags) { Add-OwnedUsbValue $Root $Journal $State 'Root' $flag 'DWord' 1 }
+    foreach ($entry in @($State.Entries | Where-Object { $_.Section -eq 'AllowInstanceIDs' -and $_.Value -notin $Allowed })) {
+        Remove-OwnedUsbValue $Root $Journal $State $entry
+    }
+    foreach ($id in @($Allowed | Select-Object -Unique)) { Add-UsbListItem $Root $Journal $State 'AllowInstanceIDs' $id }
+}
+function Undo-OwnedUsbPolicy($Root,$Journal,$State) {
+    $State.Active = $false
+    Save-UsbJournal $Journal $State
+    $errors = @()
+    $removed = @()
+    foreach ($entry in @($State.Entries | Where-Object { $_.Section -ne 'Root' })) {
+        try { Remove-OwnedUsbValue $Root $Journal $State $entry; $removed += $entry }
+        catch { $errors += $_.Exception.Message }
+    }
+    $foreign = @(Get-ForeignUsbPolicy $Root $State)
+    foreach ($entry in @($State.Entries | Where-Object { $_.Section -eq 'Root' })) {
+        try {
+            if ((Get-UsbValue $Root $entry.Name) -and ($foreign.Count -gt 0 -or $errors.Count -gt 0)) {
+                throw "Shared flag $($entry.Name) retained due to foreign or unresolved policy ($($foreign -join ', '))"
+            }
+            Remove-OwnedUsbValue $Root $Journal $State $entry
+            $removed += $entry
+        } catch { $errors += $_.Exception.Message }
+    }
+    return [pscustomobject]@{Errors=@($errors); Removed=@($removed)}
+}
+# END USB_POLICY_OWNERSHIP_V1
 
 $whitelistFile = "C:\Program Files (x86)\ossec-agent\shared\usb_whitelist.txt"
 $logFile       = "C:\Program Files (x86)\ossec-agent\active-response\active-responses.log"
@@ -115,33 +277,24 @@ if (-not $amInstalledCopy) {
         exit 1
     }
 
-    # [1] remove old v1/v2 leftovers ---------------------------------------
-    foreach ($tn in @('Wazuh Hybrid USB Sync', $taskSync, $taskPlug)) {
-        if (Get-ScheduledTask -TaskName $tn -ErrorAction SilentlyContinue) {
-            Unregister-ScheduledTask -TaskName $tn -Confirm:$false -ErrorAction SilentlyContinue
-            Write-Host "[1] removed scheduled task '$tn'"
+    # Do not claim unknown legacy settings or enable unrelated disabled devices.
+    try {
+        $existing = Read-UsbJournal $journal
+        if (-not $existing -and ((Test-Path $installPath) -or (Test-Path $stateFile) -or (Test-Path $cacheFile) -or
+            (Test-Path 'C:\ProgramData\Wazuh\hybrid_sync_usb_v2.ps1') -or
+            (Get-ScheduledTask -TaskName 'Wazuh Hybrid USB Sync' -ErrorAction SilentlyContinue) -or
+            (Get-ScheduledTask -TaskName $taskSync -ErrorAction SilentlyContinue) -or
+            (Get-ScheduledTask -TaskName $taskPlug -ErrorAction SilentlyContinue))) {
+            throw 'Legacy installation without ownership metadata: manual policy review required.'
         }
-    }
-    Get-CimInstance Win32_Process -ErrorAction SilentlyContinue |
-        Where-Object { $_.CommandLine -match 'Start-UsbWatcher|hybrid_sync_usb_v2' } |
-        ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue; Write-Host "[1] killed v2 watcher process $($_.ProcessId)" }
-    # be surgical: only delete C:\ProgramData\Wazuh if it really is the v2 layout
-    if (Test-Path "C:\ProgramData\Wazuh\hybrid_sync_usb_v2.ps1") {
-        Remove-Item "C:\ProgramData\Wazuh" -Recurse -Force -ErrorAction SilentlyContinue
-        Write-Host "[1] removed v2 package install C:\ProgramData\Wazuh"
-    }
-
-    # [2] repair NON-storage devices v2 wrongly disabled (Code 22) ----------
-    Get-CimInstance Win32_PnPEntity -Filter "ConfigManagerErrorCode = 22" -ErrorAction SilentlyContinue |
-        Where-Object { $_.PNPDeviceID -like 'USB\VID_*' } |
-        ForEach-Object {
-            $isStorage = ($_.Service -eq 'USBSTOR')
-            foreach ($c in @($_.CompatibleID)) { if ($c -and $c -match '^USB\\Class_08') { $isStorage = $true } }
-            if (-not $isStorage) {
-                Enable-PnpDevice -InstanceId $_.PNPDeviceID -Confirm:$false -ErrorAction SilentlyContinue
-                Write-Host "[2] re-enabled wrongly-disabled device: $($_.Name)" -ForegroundColor Green
+        foreach ($tn in @($taskSync,$taskPlug)) {
+            $task = Get-ScheduledTask -TaskName $tn -ErrorAction SilentlyContinue
+            if ($task) {
+                if ($task.State -eq 'Running') { Stop-ScheduledTask -InputObject $task -ErrorAction Stop }
+                Unregister-ScheduledTask -InputObject $task -Confirm:$false -ErrorAction Stop
             }
         }
+    } catch { Write-Log "INSTALL FAILED: $($_.Exception.Message)"; exit 1 }
 
     # [3] install self ------------------------------------------------------
     if (-not (Test-Path $workDir)) { New-Item -ItemType Directory -Path $workDir -Force | Out-Null }
@@ -195,16 +348,17 @@ if (-not $amInstalledCopy) {
 
     # [5] first sync (runs the INSTALLED copy -> sync mode) ------------------
     Write-Host "[5] running first sync..." -ForegroundColor Cyan
-    & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $installPath
+    & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $installPath -ActivatePolicy
+    if ($LASTEXITCODE -ne 0) { Write-Log "First sync failed; review policy conflicts."; exit 1 }
 
     # [6] verification ------------------------------------------------------
     Write-Host ""
     Write-Host "=== verification ===" -ForegroundColor Cyan
     $reg = "HKLM:\SOFTWARE\Policies\Microsoft\Windows\DeviceInstall\Restrictions"
-    Write-Host "--- policy root (expect AllowDenyLayered/DenyDeviceIDs/DenyDeviceIDsRetroactive/AllowInstanceIDs = 1, DenyUnspecified EMPTY) ---"
+    Write-Host "--- policy root (foreign settings may remain) ---"
     Get-ItemProperty $reg -ErrorAction SilentlyContinue |
         Select-Object AllowDenyLayered, DenyDeviceIDs, DenyDeviceIDsRetroactive, AllowInstanceIDs, DenyUnspecified | Format-List
-    Write-Host "--- deny list (expect only USB\Class_08) ---"
+    Write-Host "--- deny list (USB\Class_08 and any foreign entries) ---"
     (Get-Item "$reg\DenyDeviceIDs" -ErrorAction SilentlyContinue).Property | ForEach-Object {
         "  $_ = $((Get-ItemProperty "$reg\DenyDeviceIDs").$_)"
     }
@@ -219,8 +373,8 @@ if (-not $amInstalledCopy) {
     Get-CimInstance Win32_PnPEntity -Filter "ConfigManagerErrorCode <> 0" |
         Select-Object Name, ConfigManagerErrorCode | Format-Table -AutoSize
 
-    Write-Host "DONE. Storage-only USB control is active." -ForegroundColor Green
-    Write-Host "Camera/keyboard/mouse/Bluetooth/hubs are OUTSIDE this policy."
+    Write-Host "DONE. Sync completed; review log for policy conflicts." -ForegroundColor Green
+    Write-Host "Existing external policies have not been removed."
     Write-Host "Log: $localLog"
     exit 0
 }
@@ -244,6 +398,9 @@ if (-not (Test-Path $workDir)) { New-Item -ItemType Directory -Path $workDir -Fo
 # the install from (e.g. the one on your Desktop).
 try {
     if (Test-Path $sharedSelf) {
+        if ((Get-Content -LiteralPath $sharedSelf -Raw -ErrorAction Stop) -notmatch '(?m)^# BEGIN USB_POLICY_OWNERSHIP_V1\s*$') {
+            throw 'Refusing shared engine without ownership-aware policy support'
+        }
         $newHash = (Get-FileHash -Path $sharedSelf -Algorithm SHA256).Hash
         $curHash = (Get-FileHash -Path $installPath -Algorithm SHA256).Hash
         if ($newHash -ne $curHash) {
@@ -252,6 +409,21 @@ try {
         }
     }
 } catch { Write-Log "self-update check failed: $($_.Exception.Message)" }
+
+try {
+    $policyState = Read-UsbJournal $journal
+    if (-not $policyState) {
+        if (-not $ActivatePolicy -or (Test-Path $stateFile) -or (Test-Path $cacheFile)) {
+            throw 'Missing ownership journal: fresh installation or manual legacy review required'
+        }
+        $policyState = [pscustomobject]@{Version=1; Active=$true; Entries=@()}
+        Save-UsbJournal $journal $policyState
+    } elseif (-not $policyState.Active) {
+        if (-not $ActivatePolicy -or @($policyState.Entries).Count -gt 0) { throw 'Inactive or incomplete uninstall; resolve ownership conflicts before reinstalling' }
+        $policyState.Active = $true
+        Save-UsbJournal $journal $policyState
+    }
+} catch { Write-Log "POLICY NOT APPLIED: $($_.Exception.Message)"; exit 1 }
 
 # ---- read whitelist (FAIL-SECURE: missing file = allow nothing) ----
 if (Test-Path $whitelistFile) {
@@ -323,86 +495,32 @@ Set-Content -Path $cacheFile -Value $union -Encoding ascii
 
 $allowInstances = @(($union | ForEach-Object { ($_ -split '\|')[1] }) + $directInstances | Select-Object -Unique)
 
-# ---- apply registry policy (elevation-guarded writes) ----
-$regErrors = 0
-function Set-RegSafe {
-    param($Path, $Name, $Value, $Type)
-    try { Set-ItemProperty -Path $Path -Name $Name -Value $Value -Type $Type -ErrorAction Stop }
-    catch { $script:regErrors++; Write-Log "REGISTRY WRITE FAILED: $Path\$Name = $Value ($($_.Exception.Message))" }
-}
-function Clear-RegValues($Path) {
-    if (Test-Path $Path) {
-        Get-Item -Path $Path | Select-Object -ExpandProperty Property | ForEach-Object {
-            try { Remove-ItemProperty -Path $Path -Name $_ -Force -ErrorAction Stop }
-            catch { $script:regErrors++; Write-Log "REGISTRY WRITE FAILED: could not clear $Path\$_" }
+# ---- apply only owned registry policy values ----
+try {
+    Sync-OwnedUsbPolicy $regPath $journal $policyState $allowInstances
+    & gpupdate.exe /target:computer /force | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw "gpupdate failed with exit code $LASTEXITCODE" }
+    foreach ($flag in @('DenyDeviceIDs','DenyDeviceIDsRetroactive','AllowDenyLayered','AllowInstanceIDs')) {
+        if (-not (Test-UsbMatch (Get-UsbValue $regPath $flag) 'DWord' 1)) { throw "Policy refresh changed required flag: $flag" }
+    }
+    foreach ($entry in @($policyState.Entries)) {
+        if (-not (Test-UsbMatch (Get-UsbValue (Get-UsbPath $regPath $entry.Section) $entry.Name) $entry.Kind $entry.Value)) { throw "Policy refresh changed owned value: $($entry.Section)\$($entry.Name)" }
+    }
+    foreach ($section in @('DenyDeviceIDs','AllowInstanceIDs')) {
+        $expected = if ($section -eq 'DenyDeviceIDs') { @('USB\Class_08') } else { $allowInstances }
+        $path = Get-UsbPath $regPath $section
+        $actual = @()
+        if (Test-Path -LiteralPath $path) {
+            $actual = @((Get-Item -LiteralPath $path -ErrorAction Stop).GetValueNames() | ForEach-Object { (Get-UsbValue $path $_).Value })
         }
+        foreach ($id in $expected) { if ($actual -notcontains $id) { throw "Missing required entry after policy refresh: $id" } }
     }
-}
-
-$regPath   = "HKLM:\SOFTWARE\Policies\Microsoft\Windows\DeviceInstall\Restrictions"
-$denyPath  = "$regPath\DenyDeviceIDs"
-$allowPath = "$regPath\AllowInstanceIDs"
-
-$desiredState = (@($allowInstances | Sort-Object) + 'DENY=USB\Class_08;LAYERED') -join ';'
-$lastState = if (Test-Path $stateFile) { Get-Content $stateFile -Raw -ErrorAction SilentlyContinue } else { '' }
-
-# CONTAMINATION CHECK (learned the hard way): another USB-control tool (e.g. the
-# old v1/v2 block-all design) can write its legacy values into the SAME policy
-# key while our state file still matches. DenyUnspecified=1 then silently
-# block-alls the machine again - cameras, Bluetooth, any new device - even
-# though our own values are all present and "intact". So treat ANY legacy value
-# as a reason to rewrite the whole policy, which also strips them.
-$legacyValues = @('DenyUnspecified','AllowDeviceIDs','AllowDeviceIDsEnabled','AllowDeviceIDsRetroactive','AllowDeviceClasses')
-$legacyFound = @()
-foreach ($lv in $legacyValues) {
-    if ($null -ne (Get-ItemProperty -Path $regPath -Name $lv -ErrorAction SilentlyContinue).$lv) { $legacyFound += $lv }
-}
-if ($legacyFound.Count -gt 0) {
-    Write-Log "CONTAMINATION: foreign block-all value(s) found in the policy key [$($legacyFound -join ', ')] - another USB tool is fighting this one. Stripping them and reapplying storage-only policy."
-}
-
-$policyIntact = (Test-Path $allowPath) -and
-    ((Get-ItemProperty -Path $regPath -Name DenyDeviceIDs -ErrorAction SilentlyContinue).DenyDeviceIDs -eq 1) -and
-    ($legacyFound.Count -eq 0)
-
-if (($lastState.Trim() -ne $desiredState) -or (-not $policyIntact)) {
-    foreach ($p in @($regPath, $denyPath, $allowPath)) {
-        if (-not (Test-Path $p)) { New-Item -Path $p -Force -ErrorAction SilentlyContinue | Out-Null }
-        if (-not (Test-Path $p)) { $regErrors++; Write-Log "REGISTRY WRITE FAILED: could not create $p - not elevated / not SYSTEM?" }
+    $foreign = @(Get-ForeignUsbPolicy $regPath $policyState)
+    if ($foreign.Count -gt 0) {
+        Write-Log "WARNING: foreign device policy preserved ($($foreign -join ', ')); skipping automatic devnode removal to avoid interfering with it. Effective access may differ."
+        exit 0
     }
-
-    # layered evaluation: Instance-ID allow outranks Device-ID deny
-    Set-RegSafe $regPath "AllowDenyLayered" 1 "DWord"
-    # deny ONLY the USB mass-storage interface class, incl. already-installed
-    Set-RegSafe $regPath "DenyDeviceIDs" 1 "DWord"
-    Set-RegSafe $regPath "DenyDeviceIDsRetroactive" 1 "DWord"
-    Clear-RegValues $denyPath
-    Set-RegSafe $denyPath "1" "USB\Class_08" "String"
-    # allow the whitelisted drives by exact instance path
-    Set-RegSafe $regPath "AllowInstanceIDs" 1 "DWord"
-    Clear-RegValues $allowPath
-    $i = 1
-    foreach ($inst in $allowInstances) {
-        Set-RegSafe $allowPath $i.ToString() $inst "String"
-        $i++
-    }
-
-    # remove every artifact of the old block-all design (v1/v2): DenyUnspecified
-    # blocked ALL new device types (hubs, phones, new keyboards...) and needed
-    # storage-layer + class-exemption workarounds. None of that exists in v3.
-    foreach ($legacyVal in $legacyValues) {
-        Remove-ItemProperty -Path $regPath -Name $legacyVal -Force -ErrorAction SilentlyContinue
-    }
-    foreach ($legacyKey in @("$regPath\AllowDeviceIDs", "$regPath\AllowDeviceClasses")) {
-        Remove-Item -Path $legacyKey -Recurse -Force -ErrorAction SilentlyContinue
-    }
-
-    if ($regErrors -eq 0) {
-        gpupdate /target:computer /force | Out-Null
-        Set-Content -Path $stateFile -Value $desiredState -Encoding ascii
-        Write-Log "policy applied: deny USB\Class_08 (storage only, retroactive) + $($allowInstances.Count) instance allow(s), layered"
-    }
-}
+} catch { Write-Log "POLICY NOT VERIFIED: $($_.Exception.Message)"; exit 1 }
 
 # ---- reconcile plugged/cached devices with the new policy ----
 # Windows enforces at INSTALL time only, so flip state ourselves:
@@ -431,11 +549,7 @@ foreach ($id in $purge) {
 }
 if ($rescan) { & pnputil /scan-devices 2>&1 | Out-Null }
 
-if ($regErrors -gt 0) {
-    Write-Log "FAILED: $regErrors registry write(s) denied - policy NOT applied. Run elevated / as SYSTEM."
-} else {
-    Write-Log "Success: $($wantedPairs.Count) whitelisted device(s), $($allowInstances.Count) instance allow(s), $($purge.Count) devnode(s) re-triggered. Storage-only enforcement active."
-}
+Write-Log "Registry policy read back; hardware access not independently verified."
 
 } finally {
     if ($gotMutex) { [void]$mutex.ReleaseMutex() }
