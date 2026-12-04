@@ -13,7 +13,8 @@
 #                  may receive -ActivatePolicy from the explicit installer.
 # For a reviewed legacy v3 migration, see POLICY-OWNERSHIP-RECOVERY.md.
 # Do NOT publish this ownership-aware release to the old fleet's shared engine
-# filename until hosts have been migrated. Old engines lack this release's gate.
+# filename. The ownership-aware distribution and shared-update filename is
+# hybrid_sync_usb_owned.ps1. Installed and Active Response paths are unchanged.
 #
 # WHAT IT ENFORCES: the Windows Device Installation Restrictions policy, scoped
 # to USB MASS STORAGE ONLY. Keyboards, mice, cameras, Bluetooth, hubs, printers
@@ -150,6 +151,98 @@ function Get-ForeignUsbPolicy {
             if ($section -ne 'Root' -or $child.PSChildName -notin @('DenyDeviceIDs','AllowInstanceIDs')) { "$section\$($child.PSChildName)" }
         }
     }
+}
+# Reconciliation scope is independent of ownership/cleanup scope. The latter
+# remains conservative about every foreign value. For device operations,
+# distinguish restrictions that cannot authorize a storage node from rules
+# that might conflict with the particular node.
+function Test-UsbStorageNode($Device) {
+    if ($Device.Service -in @('USBSTOR','UASPSTOR')) { return $true }
+    foreach ($id in @($Device.CompatibleID)) {
+        if ($id -match '^USB\\Class_08(?:&|$)') { return $true }
+    }
+    return $false
+}
+function Get-UsbDevicePolicyConflicts($Root,[string[]]$Foreign,$Device,[bool]$Grant) {
+    $ids = @(@($Device.HardwareID) + @($Device.CompatibleID) | Where-Object { $_ })
+    foreach ($rule in @($Foreign)) {
+        # Global deny-only flags cannot authorize a revoked device. For
+        # grants defer to other administrators' potentially applicable rules.
+        if ($rule -match '^Root\\(DenyUnspecified|DenyRemovableDevices|DenyDeviceIDsRetroactive|DenyInstanceIDsRetroactive|DenyDeviceClassesRetroactive)$') {
+            if ($Grant) { $rule }
+            continue
+        }
+        if ($rule -match '^(AllowInstanceIDs|DenyDeviceIDs)\\([1-9][0-9]*)$') {
+            $section = $Matches[1]; $name = $Matches[2]
+            $v = Get-UsbValue (Get-UsbPath $Root $section) $name
+            if (-not $v -or $v.Kind -ne 'String') { $rule; continue }
+            if ($section -eq 'AllowInstanceIDs') {
+                # A separate exact authorization is not ours to override.
+                if ($v.Value -ieq $Device.InstanceId) { $rule }
+                continue
+            }
+            # A deny does not authorize a revoked device. For a grant,
+            # only recognize clearly different USB interface classes as
+            # unrelated; otherwise conservatively defer to external policy.
+            if (-not $Grant) { continue }
+            if ($v.Value -match '^USB\\Class_([0-9A-F]{2})(?:&[A-Za-z0-9_]+)*$' -and
+                $Matches[1] -ine '08' -and $ids.Count -gt 0 -and $ids -notcontains $v.Value) { continue }
+            $rule
+            continue
+        }
+        if ($rule -match '^Root\\(AllowDeviceIDs|DenyInstanceIDs|AllowDeviceClasses|DenyDeviceClasses)$') {
+            # A root child is reported using the same notation as a root
+            # flag. Inspect it as a list; do not treat unknown schemas as safe.
+            $section = $Matches[1]
+            $path = "$Root\$section"
+            if (-not (Test-Path -LiteralPath $path -ErrorAction Stop)) { $rule; continue }
+            if ($section -like 'Deny*' -and -not $Grant) { continue }
+            if ($section -notin @('AllowDeviceIDs','DenyInstanceIDs')) { $rule; continue }
+            $unsafe = $false
+            $key = Get-Item -LiteralPath $path -ErrorAction Stop
+            foreach ($name in $key.GetValueNames()) {
+                $v = Get-UsbValue $path $name
+                if ($name -notmatch '^[1-9][0-9]*$' -or $v.Kind -ne 'String') { $unsafe = $true; break }
+                if ($section -eq 'DenyInstanceIDs') {
+                    if ($v.Value -ieq $Device.InstanceId) { $unsafe = $true; break }
+                } elseif ($ids.Count -eq 0 -or $ids -contains $v.Value -or
+                    $v.Value -notmatch '^USB\\Class_(?!08)[0-9A-F]{2}(?:&[A-Za-z0-9_]+)*$') {
+                    # Only known-disjoint USB classes are excluded. An
+                    # unfamiliar or broader external allow may be relevant.
+                    $unsafe = $true; break
+                }
+            }
+            if ($unsafe -or @(Get-ChildItem -LiteralPath $path -ErrorAction Stop).Count -gt 0) { $rule }
+            continue
+        }
+        # Unknown global settings/classes/schema remain a conflict.
+        $rule
+    }
+}
+function Get-UsbReconciliationPlan($Root,[string[]]$Foreign,$Devices,$PresentIds,[string[]]$Allowed) {
+    foreach ($dev in @($Devices)) {
+        if (-not $dev.InstanceId -or -not (Test-UsbStorageNode $dev)) { continue }
+        $grant = $Allowed -contains $dev.InstanceId
+        if ($grant -and (-not $PresentIds[$dev.InstanceId.ToUpperInvariant()] -or $dev.Status -eq 'OK')) { continue }
+        $conflicts = @(Get-UsbDevicePolicyConflicts $Root $Foreign $dev $grant | Select-Object -Unique)
+        [pscustomobject]@{InstanceId=$dev.InstanceId; Grant=$grant; Conflicts=$conflicts}
+    }
+}
+function Get-UsbMutexTimeoutExitCode([bool]$Activate) {
+    if ($Activate) { return 1 }
+    return 0 # ordinary overlapping trigger; no new health result
+}
+# Actual install orchestration calls this before replacing task definitions.
+function Invoke-UsbFirstSync([scriptblock]$RunFirstSync,[scriptblock]$ConfigureTasks) {
+    $code = & $RunFirstSync
+    if ($code -notin @(0,3010)) { return 1 }
+    & $ConfigureTasks | Out-Null
+    return [int]$code
+}
+function Invoke-UsbVerifiedPolicyRefresh($Root,$State,[string[]]$Allowed,[scriptblock]$Refresh) {
+    $code = & $Refresh
+    if ($code -ne 0) { throw "gpupdate failed with exit code $code" }
+    Assert-UsbPolicyReadback $Root $State $Allowed
 }
 function Add-OwnedUsbValue($Root,$Journal,$State,$Section,$Name,$Kind,$Value) {
     $path = Get-UsbPath $Root $Section
@@ -341,7 +434,7 @@ $cacheFile     = "$workDir\instance_cache.txt"
 $stateFile     = "$workDir\applied_state.txt"
 $localLog      = "$workDir\usb-sync.log"
 $installPath   = "$workDir\hybrid_sync_usb.ps1"
-$sharedSelf    = "C:\Program Files (x86)\ossec-agent\shared\hybrid_sync_usb.ps1"
+$sharedSelf    = "C:\Program Files (x86)\ossec-agent\shared\hybrid_sync_usb_owned.ps1"
 $taskSync      = "Wazuh USB Sync v3"
 $taskPlug      = "Wazuh USB Sync v3 OnPlug"
 
@@ -382,6 +475,21 @@ function Write-UsbHealth([string]$Status,[string]$Detail) {
     catch { Write-Warning "USB policy health persistence failed: $($_.Exception.Message)" }
 }
 
+function Install-UsbEngineFile([string]$Source,[string]$Destination) {
+    $parent = Split-Path -Path $Destination -Parent
+    if (-not (Test-Path -LiteralPath $parent)) { New-Item -ItemType Directory -Path $parent -Force -ErrorAction Stop | Out-Null }
+    $stage = Join-Path $parent ('.usb-engine-' + [guid]::NewGuid().ToString('N') + '.tmp')
+    try {
+        Copy-Item -LiteralPath $Source -Destination $stage -ErrorAction Stop
+        if (Test-Path -LiteralPath $Destination) {
+            [System.IO.File]::Replace($stage,$Destination,$null)
+        } else {
+            [System.IO.File]::Move($stage,$Destination)
+        }
+    } finally {
+        if (Test-Path -LiteralPath $stage) { Remove-Item -LiteralPath $stage -Force -ErrorAction SilentlyContinue }
+    }
+}
 function Test-IsAdmin {
     ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole(
         [Security.Principal.WindowsBuiltInRole]::Administrator)
@@ -420,13 +528,8 @@ if (-not $amInstalledCopy) {
         if ($existing -and -not $existing.Active -and @($existing.Entries).Count -gt 0) {
             throw 'Incomplete uninstall; resolve ownership conflicts before reinstalling'
         }
-        foreach ($tn in @($taskSync,$taskPlug)) {
-            $task = Get-ScheduledTask -TaskName $tn -ErrorAction SilentlyContinue
-            if ($task) {
-                if ($task.State -eq 'Running') { Stop-ScheduledTask -InputObject $task -ErrorAction Stop }
-                Unregister-ScheduledTask -InputObject $task -Confirm:$false -ErrorAction Stop
-            }
-        }
+        # Do not unregister existing tasks: a failed first sync must not
+        # disable ongoing enforcement. Existing names/paths remain compatible.
         # Serialize journal preparation with sync/uninstall. Release before
         # first sync, which must acquire the same mutex in its child process.
         $installMutex = New-Object System.Threading.Mutex($false, 'Global\WazuhUsbSyncV3')
@@ -436,6 +539,9 @@ if (-not $amInstalledCopy) {
             catch [System.Threading.AbandonedMutexException] { $installLocked = $true }
             if (-not $installLocked) { throw 'USB synchronization still running; retry installation' }
             $null = Prepare-UsbInstallation $journal ([bool]$legacy) ([bool]$ReviewedLegacyMigration)
+            Install-UsbEngineFile $PSCommandPath $installPath
+            Install-UsbEngineFile $PSCommandPath $arPath
+            Write-Host "[3] installed engine and Active Response copy"
         } finally {
             if ($installLocked) { [void]$installMutex.ReleaseMutex() }
             $installMutex.Dispose()
@@ -446,66 +552,55 @@ if (-not $amInstalledCopy) {
         exit 1
     }
 
-    # [3] install self ------------------------------------------------------
-    if (-not (Test-Path $workDir)) { New-Item -ItemType Directory -Path $workDir -Force | Out-Null }
-    try { Copy-Item -LiteralPath $PSCommandPath -Destination $installPath -Force -ErrorAction Stop }
-    catch { Write-UsbHealth 'INSTALL_INCOMPLETE' $_.Exception.Message; exit 1 }
-    Write-Host "[3] installed engine -> $installPath"
-
-    # [3b] self-bootstrap Active Response: copy self to active-response\bin\ so
-    #      the Wazuh AR command defined in ossec.conf can call it. Idempotent.
-    $arBin = "C:\Program Files (x86)\ossec-agent\active-response\bin\hybrid_sync_usb.ps1"
-    if ($PSCommandPath -and (Test-Path -LiteralPath $PSCommandPath)) {
-        try {
-            $arDir = Split-Path -LiteralPath $arBin -Parent
-            if (-not (Test-Path -LiteralPath $arDir)) { New-Item -ItemType Directory -Path $arDir -Force | Out-Null }
-            Copy-Item -Path $PSCommandPath -Destination $arBin -Force
-            Write-Host "[3b] placed engine in AR bin -> $arBin"
-        } catch {
-            Write-Host "[3b] WARNING: could not place in AR bin: $($_.Exception.Message)" -ForegroundColor Yellow
-        }
-    }
-
-    # First sync before registering any scheduled task.
+    # First sync before replacing task definitions; retain existing tasks on
+    # failure. The child must acquire the mutex, so the installer released it.
     Write-Host "[4] running first sync..." -ForegroundColor Cyan
-    & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $installPath -ActivatePolicy
-    if ($LASTEXITCODE -notin @(0,3010)) {
-        Write-Log "INSTALL INCOMPLETE: first sync failed; no new scheduled tasks registered. Engine and journal remain. Review USB_POLICY_STATUS in the log/registry and recovery documentation; retry or uninstall."
+    try {
+        $initialResult = Invoke-UsbFirstSync {
+            & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $installPath -ActivatePolicy | Out-Host
+            return $LASTEXITCODE
+        } {
+            # [4] scheduled tasks (SYSTEM) -----------------------------------------
+            # WHY Task Scheduler and not a Wazuh <wodle name="command">:
+            #   * a wodle needs wazuh_command.remote_commands=1 set LOCALLY on every
+            #     agent (Wazuh refuses to let a manager enable remote execution), which
+            #     defeats the point of a centrally-managed rollout;
+            #   * a wodle can only POLL on a fixed interval, so it could never react to
+            #     a device being plugged in. The ONEVENT task below can.
+            $runArgs   = "-NoProfile -ExecutionPolicy Bypass -File `"$installPath`""
+            $action    = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument $runArgs
+            $trgBoot   = New-ScheduledTaskTrigger -AtStartup
+            $trgRepeat = New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(2) `
+                         -RepetitionInterval (New-TimeSpan -Minutes 5) -RepetitionDuration (New-TimeSpan -Days 3650)
+            $principal = New-ScheduledTaskPrincipal -UserId 'SYSTEM' -LogonType ServiceAccount -RunLevel Highest
+            $settings  = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries `
+                         -MultipleInstances IgnoreNew -ExecutionTimeLimit (New-TimeSpan -Minutes 10)
+            Register-ScheduledTask -TaskName $taskSync -Action $action -Trigger $trgBoot, $trgRepeat `
+                -Principal $principal -Settings $settings -Force -ErrorAction Stop | Out-Null
+            Write-Host "[4] registered '$taskSync' (at startup + every 5 min)"
+
+            # on-plug trigger: Kernel-PnP configuration events = device arrival/install.
+            # schtasks (not Register-ScheduledTask) because only it exposes ONEVENT simply.
+            $xpath = "*[System[Provider[@Name='Microsoft-Windows-Kernel-PnP'] and (EventID=400 or EventID=410 or EventID=411 or EventID=430)]]"
+            & schtasks.exe /Create /F /TN "$taskPlug" /RU "SYSTEM" /RL HIGHEST /SC ONEVENT `
+                /EC "Microsoft-Windows-Kernel-PnP/Configuration" /MO $xpath `
+                /TR "powershell.exe $runArgs" | Out-Null
+            if ($LASTEXITCODE -eq 0) {
+                Write-Host "[4] registered '$taskPlug' (device-plug event -> instant sync)"
+            } else {
+                throw "On-plug task registration failed ($LASTEXITCODE); periodic synchronization task retained"
+            }
+
+        }
+    } catch {
+        Write-UsbHealth 'INSTALL_INCOMPLETE' "$($_.Exception.Message); existing task definitions were not explicitly removed"
         exit 1
     }
-
-    $firstSyncReboot = ($LASTEXITCODE -eq 3010)
-
-    # [4] scheduled tasks (SYSTEM) -----------------------------------------
-    # WHY Task Scheduler and not a Wazuh <wodle name="command">:
-    #   * a wodle needs wazuh_command.remote_commands=1 set LOCALLY on every
-    #     agent (Wazuh refuses to let a manager enable remote execution), which
-    #     defeats the point of a centrally-managed rollout;
-    #   * a wodle can only POLL on a fixed interval, so it could never react to
-    #     a device being plugged in. The ONEVENT task below can.
-    $runArgs   = "-NoProfile -ExecutionPolicy Bypass -File `"$installPath`""
-    $action    = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument $runArgs
-    $trgBoot   = New-ScheduledTaskTrigger -AtStartup
-    $trgRepeat = New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(2) `
-                 -RepetitionInterval (New-TimeSpan -Minutes 5) -RepetitionDuration (New-TimeSpan -Days 3650)
-    $principal = New-ScheduledTaskPrincipal -UserId 'SYSTEM' -LogonType ServiceAccount -RunLevel Highest
-    $settings  = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries `
-                 -MultipleInstances IgnoreNew -ExecutionTimeLimit (New-TimeSpan -Minutes 10)
-    Register-ScheduledTask -TaskName $taskSync -Action $action -Trigger $trgBoot, $trgRepeat `
-        -Principal $principal -Settings $settings -Force | Out-Null
-    Write-Host "[4] registered '$taskSync' (at startup + every 5 min)"
-
-    # on-plug trigger: Kernel-PnP configuration events = device arrival/install.
-    # schtasks (not Register-ScheduledTask) because only it exposes ONEVENT simply.
-    $xpath = "*[System[Provider[@Name='Microsoft-Windows-Kernel-PnP'] and (EventID=400 or EventID=410 or EventID=411 or EventID=430)]]"
-    & schtasks.exe /Create /F /TN "$taskPlug" /RU "SYSTEM" /RL HIGHEST /SC ONEVENT `
-        /EC "Microsoft-Windows-Kernel-PnP/Configuration" /MO $xpath `
-        /TR "powershell.exe $runArgs" | Out-Null
-    if ($LASTEXITCODE -eq 0) {
-        Write-Host "[4] registered '$taskPlug' (device-plug event -> instant sync)"
-    } else {
-        Write-Host "[4] WARNING: on-plug task failed to register (5-min sync still active)" -ForegroundColor Yellow
+    if ($initialResult -notin @(0,3010)) {
+        Write-Log "INSTALL INCOMPLETE: first sync failed; existing scheduled tasks retained, no new tasks registered. Review USB_POLICY_STATUS and retry."
+        exit 1
     }
+    $firstSyncReboot = ($initialResult -eq 3010)
 
     # [6] verification ------------------------------------------------------
     Write-Host ""
@@ -544,7 +639,7 @@ if (-not $amInstalledCopy) {
 $mutex = New-Object System.Threading.Mutex($false, 'Global\WazuhUsbSyncV3')
 $gotMutex = $false
 try { $gotMutex = $mutex.WaitOne(30000) } catch [System.Threading.AbandonedMutexException] { $gotMutex = $true }
-if (-not $gotMutex) { Write-Log "another sync is still running after 30s - skipping this trigger"; $mutex.Dispose(); exit 1 }
+if (-not $gotMutex) { Write-Log "another sync is still running after 30s - skipping this trigger"; $mutex.Dispose(); exit (Get-UsbMutexTimeoutExitCode ([bool]$ActivatePolicy)) }
 
 try {
 
@@ -564,14 +659,15 @@ try {
 # Only ever runs in sync mode, so it can never overwrite the copy you launched
 # the install from (e.g. the one on your Desktop).
 try {
-    if (($PSCommandPath -ieq $installPath) -and (Test-Path $sharedSelf)) {
+    if (-not $ActivatePolicy -and ($PSCommandPath -ieq $installPath) -and (Test-Path $sharedSelf)) {
         if (-not (Test-UsbSharedEngine (Get-Content -LiteralPath $sharedSelf -Raw -ErrorAction Stop))) {
             throw 'Refusing shared engine without ownership-aware policy support'
         }
         $newHash = (Get-FileHash -Path $sharedSelf -Algorithm SHA256).Hash
         $curHash = (Get-FileHash -Path $installPath -Algorithm SHA256).Hash
         if ($newHash -ne $curHash) {
-            Copy-Item -Path $sharedSelf -Destination $installPath -Force
+            Install-UsbEngineFile $sharedSelf $installPath
+            Install-UsbEngineFile $sharedSelf $arPath
             Write-Log "self-updated from manager-pushed shared copy (takes effect next run)"
         }
     }
@@ -616,17 +712,6 @@ function Get-VidPidPair($instanceId) {
     }
     return $null
 }
-function Test-IsUsbStorageNode($dev) {
-    # storage = driven by USBSTOR, or the mass-storage interface class (08) in
-    # its compatible IDs. Both are stored in the registry, so this also works
-    # for devices that are NOT currently plugged in.
-    if ($dev.Service -eq 'USBSTOR') { return $true }
-    foreach ($c in @($dev.CompatibleID)) {
-        if ($c -and $c -match '^USB\\Class_08') { return $true }
-    }
-    return $false
-}
-
 # ---- resolve whitelist VID:PID -> full instance paths ----
 $resolved = @()
 foreach ($dev in $allUsbNodes) {
@@ -651,20 +736,14 @@ $allowInstances = @(Get-ValidUsbInstanceIds (@($union | ForEach-Object { ($_ -sp
 $revokedOwned = @($policyState.Entries | Where-Object {
     $_.Section -eq 'AllowInstanceIDs' -and $_.Value -notin $allowInstances
 } | ForEach-Object { $_.Value })
-$notRequestedStorage = @($allUsbNodes | Where-Object {
-    (Test-IsUsbStorageNode $_) -and $_.InstanceId -notin $allowInstances
-} | ForEach-Object { $_.InstanceId } | Select-Object -Unique)
 # ---- apply only owned registry policy values ----
 try {
     Sync-OwnedUsbPolicy $regPath $journal $policyState $allowInstances
-    & gpupdate.exe /target:computer /force | Out-Null
-    if ($LASTEXITCODE -ne 0) { throw "gpupdate failed with exit code $LASTEXITCODE" }
-    Assert-UsbPolicyReadback $regPath $policyState $allowInstances
-    $foreign = @(Get-ForeignUsbPolicy $regPath $policyState -IgnoreCompatible -Allowed $allowInstances)
-    if ($foreign.Count -gt 0) {
-        Write-UsbHealth 'REVOCATION_NOT_VERIFIED' "Foreign device policy preserved ($($foreign -join ', ')); device reconciliation skipped. Revoked owned instance IDs: [$($revokedOwned -join '; ')]. Non-requested storage nodes potentially affected: [$($notRequestedStorage -join '; ')]. These devices may remain usable; administrator review required."
-        exit 1
+    Invoke-UsbVerifiedPolicyRefresh $regPath $policyState $allowInstances {
+        & gpupdate.exe /target:computer /force | Out-Null
+        return $LASTEXITCODE
     }
+    $foreign = @(Get-ForeignUsbPolicy $regPath $policyState -IgnoreCompatible -Allowed $allowInstances)
 } catch { Write-UsbHealth 'POLICY_NOT_VERIFIED' "$($_.Exception.Message); revoked owned instance IDs: [$($revokedOwned -join '; ')]; device access not verified"; exit 1 }
 
 # ---- reconcile plugged/cached devices with the new policy ----
@@ -673,19 +752,12 @@ try {
 #           Present drive unmounts NOW; any later plug is a fresh install -> blocked.
 #   GRANT - a present but BLOCKED device that is now whitelisted -> delete its
 #           blocked devnode + rescan = fresh install -> allowed -> mounts.
-$purge = @()
-foreach ($dev in $allUsbNodes) {
-    $pair = Get-VidPidPair $dev.InstanceId
-    if (-not $pair) { continue }
-    if ($allowInstances -contains $dev.InstanceId.ToUpperInvariant()) {
-        if ($presentIds[$dev.InstanceId.ToUpper()] -and $dev.Status -ne 'OK' -and ($allowInstances -contains $dev.InstanceId.ToUpper())) {
-            $purge += $dev.InstanceId   # GRANT: re-trigger install, now allowed
-        }
-    } elseif (Test-IsUsbStorageNode $dev) {
-        $purge += $dev.InstanceId       # PURGE: storage, not whitelisted
-    }
+$plan = @(Get-UsbReconciliationPlan $regPath $foreign $allUsbNodes $presentIds $allowInstances)
+$blocked = @($plan | Where-Object { @($_.Conflicts).Count -gt 0 })
+$purge = @($plan | Where-Object { @($_.Conflicts).Count -eq 0 } | ForEach-Object { $_.InstanceId } | Select-Object -Unique)
+foreach ($item in $blocked) {
+    Write-Log "External policy conflict for $($item.InstanceId): $($item.Conflicts -join ', ')"
 }
-$purge = @($purge | Select-Object -Unique)
 $rescan = $false
 $reconcileFailed = $false
 $rebootRequired = $false
@@ -706,6 +778,17 @@ if ($rescan) {
     if ($outcome -eq 'RebootRequired') { $rebootRequired = $true; Write-Log 'Device rescan requires reboot' }
 }
 if ($reconcileFailed) { Write-UsbHealth 'RECONCILIATION_FAILED' "One or more PnP operations failed; hardware access not verified; reboot requested=$rebootRequired"; exit 1 }
+$externalRevoked = @($foreign | Where-Object { $_ -match '^AllowInstanceIDs\\[1-9][0-9]*$' } | ForEach-Object {
+    $name = ($_ -split '\\',2)[1]
+    $v = Get-UsbValue "$regPath\AllowInstanceIDs" $name
+    if ($v -and $v.Kind -eq 'String' -and $v.Value -in $revokedOwned) { $v.Value }
+})
+if ($blocked.Count -gt 0 -or $externalRevoked.Count -gt 0) {
+    $affected = @(@($blocked | ForEach-Object { $_.InstanceId }) + $externalRevoked | Select-Object -Unique)
+    Write-UsbHealth 'REVOCATION_NOT_VERIFIED' "Reconciled nonconflicting storage devices; external policy prevented reconciliation of [$($affected -join '; ')]; revoked owned instances: [$($revokedOwned -join '; ')]; reboot requested=$rebootRequired; hardware access not verified"
+    exit 1
+}
+if ($foreign.Count -gt 0) { Write-Log "Foreign policy retained: $($foreign -join ', '); no conflicting observed storage reconciliation candidates" }
 if ($rebootRequired) { Write-UsbHealth 'REBOOT_REQUIRED' "Policy read back; reboot needed to complete device reconciliation; hardware access not verified"; exit 3010 }
 Write-UsbHealth 'REGISTRY_VERIFIED' "Policy read back and requested PnP operations completed; hardware access not independently verified"
 exit 0

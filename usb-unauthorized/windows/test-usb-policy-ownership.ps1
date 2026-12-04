@@ -1,7 +1,7 @@
 # Run on Windows PowerShell 5.1 or PowerShell 7 for Windows.
 # Uses a disposable HKCU registry subtree, never the actual device policy.
 $ErrorActionPreference = 'Stop'
-$installer = Join-Path $PSScriptRoot 'hybrid_sync_usb.ps1'
+$installer = Join-Path $PSScriptRoot 'hybrid_sync_usb_owned.ps1'
 $uninstaller = Join-Path $PSScriptRoot 'uninstall-usb-control.ps1'
 foreach ($file in @($installer,$uninstaller,$PSCommandPath)) {
     $tokens = $null; $errors = $null
@@ -182,6 +182,60 @@ try {
     $health = ConvertFrom-Json -InputObject (Get-UsbValue $journal 'Health').Value
     Assert-True ($health.Status -eq 'LEGACY_MIGRATION_REQUIRED') 'machine-readable health persisted'
     Assert-True ((Get-UsbValue $journal 'Ownership').Value -ceq $beforeHealth) 'health does not change ownership'
+    # Per-device reconciliation, with independent foreign rules preserved.
+    $root = "$base\reconcile\Restrictions"; $journal = "$base\reconcile\Journal"
+    $state = New-State
+    Sync-OwnedUsbPolicy $root $journal $state @($idB)
+    Set-NewUsbValue "$root\DenyDeviceIDs" '2' 'String' 'USB\Class_03'
+    Set-NewUsbValue "$root\AllowInstanceIDs" '2' 'String' $idC
+    $a = [pscustomobject]@{InstanceId=$idA; Service='USBSTOR'; CompatibleID=@('USB\Class_08'); HardwareID=@('USB\VID_0781&PID_556B'); Status='OK'}
+    $b = [pscustomobject]@{InstanceId=$idB; Service='UASPSTOR'; CompatibleID=@('USB\Class_08'); HardwareID=@('USB\VID_0781&PID_556B'); Status='Error'}
+    $c = [pscustomobject]@{InstanceId=$idC; Service='USBSTOR'; CompatibleID=@('USB\Class_08'); HardwareID=@('USB\VID_0781&PID_556B'); Status='OK'}
+    $hid = [pscustomobject]@{InstanceId='USB\VID_1234&PID_5678\HID'; Service='HidUsb'; CompatibleID=@('USB\Class_03'); Status='Error'}
+    $present = @{}; foreach ($dev in @($a,$b,$c,$hid)) { $present[$dev.InstanceId] = $true }
+    $foreign = @(Get-ForeignUsbPolicy $root $state -IgnoreCompatible -Allowed @($idB))
+    $plan = @(Get-UsbReconciliationPlan $root $foreign @($a,$b,$c,$hid) $present @($idB,$hid.InstanceId))
+    Assert-True ($plan.Count -eq 3) 'non-storage node never selected'
+    Assert-True (@(($plan | Where-Object InstanceId -eq $idA).Conflicts).Count -eq 0) 'unrelated deny and other instance allow do not suppress revocation'
+    Assert-True (@(($plan | Where-Object InstanceId -eq $idB).Conflicts).Count -eq 0) 'unrelated deny does not suppress storage grant'
+    Assert-True (@(($plan | Where-Object InstanceId -eq $idC).Conflicts).Count -gt 0) 'external exact allow protected'
+    Set-NewUsbValue $root 'DenyUnspecified' 'DWord' 1
+    $foreign = @(Get-ForeignUsbPolicy $root $state -IgnoreCompatible -Allowed @($idB))
+    $plan = @(Get-UsbReconciliationPlan $root $foreign @($a,$b) $present @($idB))
+    Assert-True (@(($plan | Where-Object InstanceId -eq $idA).Conflicts).Count -eq 0) 'deny-only global policy does not suppress revoke'
+    Assert-True (@(($plan | Where-Object InstanceId -eq $idB).Conflicts).Count -gt 0) 'potentially applicable global deny defers grant'
+    Set-NewUsbValue $root 'AllowDeviceIDs' 'DWord' 1
+    Set-NewUsbValue "$root\AllowDeviceIDs" '1' 'String' 'USB\Class_03'
+    $foreign = @(Get-ForeignUsbPolicy $root $state -IgnoreCompatible -Allowed @($idB))
+    $plan = @(Get-UsbReconciliationPlan $root $foreign @($a) $present @($idB))
+    Assert-True (@($plan[0].Conflicts).Count -eq 0) 'unrelated external device-ID allow does not suppress revoke'
+    Set-ItemProperty -LiteralPath "$root\AllowDeviceIDs" -Name '1' -Value 'USB\VID_0781&PID_556B'
+    $plan = @(Get-UsbReconciliationPlan $root $foreign @($a) $present @($idB))
+    Assert-True (@($plan[0].Conflicts).Count -gt 0) 'potentially applicable external allow protected'
+
+    # Exercise production orchestration with injected process/task boundaries.
+    $trace = [System.Collections.Generic.List[string]]::new()
+    $code = Invoke-UsbFirstSync { $trace.Add('first-sync'); return 1 } { $trace.Add('tasks') }
+    Assert-True ($code -eq 1 -and ($trace -join ',') -eq 'first-sync') 'failed first sync does not replace tasks'
+    $trace.Clear()
+    $code = Invoke-UsbFirstSync { $trace.Add('first-sync'); return 3010 } { $trace.Add('tasks') }
+    Assert-True ($code -eq 3010 -and ($trace -join ',') -eq 'first-sync,tasks') 'reboot-required first sync configures tasks'
+    Assert-Throws { Invoke-UsbFirstSync { return 0 } { throw 'task registration failed' } } 'task failure propagated'
+    Assert-True ((Get-UsbMutexTimeoutExitCode $false) -eq 0) 'ordinary overlap is not failure'
+    Assert-True ((Get-UsbMutexTimeoutExitCode $true) -eq 1) 'first sync must not report success without mutex'
+    $trace.Clear()
+    Invoke-UsbVerifiedPolicyRefresh $root $state @($idB) { $trace.Add('refresh'); return 0 }
+    Assert-True (($trace -join ',') -eq 'refresh') 'refresh invoked before verified readback'
+    Assert-Throws { Invoke-UsbVerifiedPolicyRefresh $root $state @($idB) { return 1 } } 'refresh failure propagated'
+    Assert-Throws { Invoke-UsbVerifiedPolicyRefresh $root $state @($idB) { Set-ItemProperty -LiteralPath $root -Name AllowDenyLayered -Value 0; return 0 } } 'refresh-induced drift detected'
+
+    # Verify the production wiring, not just helper behavior.
+    $source = Get-Content -LiteralPath $installer -Raw
+    Assert-True ($source -notmatch '(?im)^\s*Unregister-ScheduledTask\b') 'installer never unregisters existing tasks'
+    Assert-True ($source -match 'Invoke-UsbFirstSync\s*\{\s*& powershell\.exe[^\r\n]+-ActivatePolicy') 'real first-sync child handoff wired'
+    Assert-True ($source -match 'Invoke-UsbVerifiedPolicyRefresh\s+\$regPath\s+\$policyState\s+\$allowInstances') 'real refresh wrapper wired'
+    Assert-True ($source -match 'Get-UsbReconciliationPlan\s+\$regPath\s+\$foreign') 'real reconciliation plan wired'
+    Assert-True ($source -match '\$sharedSelf\s*=\s*"[^"\r\n]+\\hybrid_sync_usb_owned\.ps1"') 'legacy shared filename not used'
     Write-Host 'PASS: ownership regression tests' -ForegroundColor Green
 } finally {
     if (Test-Path -LiteralPath $base) { Remove-Item -LiteralPath $base -Recurse -Force }

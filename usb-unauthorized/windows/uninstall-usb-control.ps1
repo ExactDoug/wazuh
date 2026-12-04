@@ -99,6 +99,98 @@ function Get-ForeignUsbPolicy {
         }
     }
 }
+# Reconciliation scope is independent of ownership/cleanup scope. The latter
+# remains conservative about every foreign value. For device operations,
+# distinguish restrictions that cannot authorize a storage node from rules
+# that might conflict with the particular node.
+function Test-UsbStorageNode($Device) {
+    if ($Device.Service -in @('USBSTOR','UASPSTOR')) { return $true }
+    foreach ($id in @($Device.CompatibleID)) {
+        if ($id -match '^USB\\Class_08(?:&|$)') { return $true }
+    }
+    return $false
+}
+function Get-UsbDevicePolicyConflicts($Root,[string[]]$Foreign,$Device,[bool]$Grant) {
+    $ids = @(@($Device.HardwareID) + @($Device.CompatibleID) | Where-Object { $_ })
+    foreach ($rule in @($Foreign)) {
+        # Global deny-only flags cannot authorize a revoked device. For
+        # grants defer to other administrators' potentially applicable rules.
+        if ($rule -match '^Root\\(DenyUnspecified|DenyRemovableDevices|DenyDeviceIDsRetroactive|DenyInstanceIDsRetroactive|DenyDeviceClassesRetroactive)$') {
+            if ($Grant) { $rule }
+            continue
+        }
+        if ($rule -match '^(AllowInstanceIDs|DenyDeviceIDs)\\([1-9][0-9]*)$') {
+            $section = $Matches[1]; $name = $Matches[2]
+            $v = Get-UsbValue (Get-UsbPath $Root $section) $name
+            if (-not $v -or $v.Kind -ne 'String') { $rule; continue }
+            if ($section -eq 'AllowInstanceIDs') {
+                # A separate exact authorization is not ours to override.
+                if ($v.Value -ieq $Device.InstanceId) { $rule }
+                continue
+            }
+            # A deny does not authorize a revoked device. For a grant,
+            # only recognize clearly different USB interface classes as
+            # unrelated; otherwise conservatively defer to external policy.
+            if (-not $Grant) { continue }
+            if ($v.Value -match '^USB\\Class_([0-9A-F]{2})(?:&[A-Za-z0-9_]+)*$' -and
+                $Matches[1] -ine '08' -and $ids.Count -gt 0 -and $ids -notcontains $v.Value) { continue }
+            $rule
+            continue
+        }
+        if ($rule -match '^Root\\(AllowDeviceIDs|DenyInstanceIDs|AllowDeviceClasses|DenyDeviceClasses)$') {
+            # A root child is reported using the same notation as a root
+            # flag. Inspect it as a list; do not treat unknown schemas as safe.
+            $section = $Matches[1]
+            $path = "$Root\$section"
+            if (-not (Test-Path -LiteralPath $path -ErrorAction Stop)) { $rule; continue }
+            if ($section -like 'Deny*' -and -not $Grant) { continue }
+            if ($section -notin @('AllowDeviceIDs','DenyInstanceIDs')) { $rule; continue }
+            $unsafe = $false
+            $key = Get-Item -LiteralPath $path -ErrorAction Stop
+            foreach ($name in $key.GetValueNames()) {
+                $v = Get-UsbValue $path $name
+                if ($name -notmatch '^[1-9][0-9]*$' -or $v.Kind -ne 'String') { $unsafe = $true; break }
+                if ($section -eq 'DenyInstanceIDs') {
+                    if ($v.Value -ieq $Device.InstanceId) { $unsafe = $true; break }
+                } elseif ($ids.Count -eq 0 -or $ids -contains $v.Value -or
+                    $v.Value -notmatch '^USB\\Class_(?!08)[0-9A-F]{2}(?:&[A-Za-z0-9_]+)*$') {
+                    # Only known-disjoint USB classes are excluded. An
+                    # unfamiliar or broader external allow may be relevant.
+                    $unsafe = $true; break
+                }
+            }
+            if ($unsafe -or @(Get-ChildItem -LiteralPath $path -ErrorAction Stop).Count -gt 0) { $rule }
+            continue
+        }
+        # Unknown global settings/classes/schema remain a conflict.
+        $rule
+    }
+}
+function Get-UsbReconciliationPlan($Root,[string[]]$Foreign,$Devices,$PresentIds,[string[]]$Allowed) {
+    foreach ($dev in @($Devices)) {
+        if (-not $dev.InstanceId -or -not (Test-UsbStorageNode $dev)) { continue }
+        $grant = $Allowed -contains $dev.InstanceId
+        if ($grant -and (-not $PresentIds[$dev.InstanceId.ToUpperInvariant()] -or $dev.Status -eq 'OK')) { continue }
+        $conflicts = @(Get-UsbDevicePolicyConflicts $Root $Foreign $dev $grant | Select-Object -Unique)
+        [pscustomobject]@{InstanceId=$dev.InstanceId; Grant=$grant; Conflicts=$conflicts}
+    }
+}
+function Get-UsbMutexTimeoutExitCode([bool]$Activate) {
+    if ($Activate) { return 1 }
+    return 0 # ordinary overlapping trigger; no new health result
+}
+# Actual install orchestration calls this before replacing task definitions.
+function Invoke-UsbFirstSync([scriptblock]$RunFirstSync,[scriptblock]$ConfigureTasks) {
+    $code = & $RunFirstSync
+    if ($code -notin @(0,3010)) { return 1 }
+    & $ConfigureTasks | Out-Null
+    return [int]$code
+}
+function Invoke-UsbVerifiedPolicyRefresh($Root,$State,[string[]]$Allowed,[scriptblock]$Refresh) {
+    $code = & $Refresh
+    if ($code -ne 0) { throw "gpupdate failed with exit code $code" }
+    Assert-UsbPolicyReadback $Root $State $Allowed
+}
 function Add-OwnedUsbValue($Root,$Journal,$State,$Section,$Name,$Kind,$Value) {
     $path = Get-UsbPath $Root $Section
     $current = Get-UsbValue $path $Name

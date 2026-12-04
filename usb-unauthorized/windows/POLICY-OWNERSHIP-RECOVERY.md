@@ -11,8 +11,10 @@ claiming effective enforcement. Other conflicting policies are also preserved.
 
 The old v3 engine will copy any manager-pushed file with its old shared
 filename. It cannot know about the new ownership journal. Do not place this
-release at that filename for a legacy fleet. Stage the release under a separate
-name/location and migrate a pilot endpoint first. Inventory endpoints with
+release at that filename. The canonical distribution file and new shared-update
+filename are both hybrid_sync_usb_owned.ps1. The installed engine and Active
+Response paths retain their previous names for task/config compatibility.
+Migrate a pilot endpoint first. Inventory endpoints with
 legacy v3 tasks or files but no valid ownership journal.
 
 For each reviewed v3 endpoint, back up the existing policy and identify its
@@ -22,7 +24,7 @@ under administrator control. Preserve third-party policy. If provenance is
 uncertain, do not delete or claim those values. Run the distribution copy
 from an elevated session outside the installed path and Active Response bin:
 
-    .\hybrid_sync_usb.ps1 -ReviewedLegacyMigration
+    .\hybrid_sync_usb_owned.ps1 -ReviewedLegacyMigration
 
 This explicit migration creates an empty inactive journal before copying the
 engine, then activates it during first sync. Existing matching values are
@@ -47,11 +49,14 @@ failure tokens. A missing or stale health value is not evidence of success.
 For a legacy engine that already self-updated without a journal, the next
 trigger reports LEGACY_MIGRATION_REQUIRED and exits nonzero; existing policy
 is left intact, but whitelist enforcement may be stale. Do not treat this
-as compliant. A borrowed authorization that was revoked or any other foreign
-policy conflict reports REVOCATION_NOT_VERIFIED, including revoked owned
-instances and non-requested storage nodes potentially still usable. This
-deliberately avoids removing another administrator's device nodes. Resolve
-the external policy and rerun sync; verify real access before declaring success.
+as compliant. Reconciliation evaluates foreign rules per confirmed USB storage node. Unrelated
+USB interface-class denies and other exact-instance allows do not suppress
+revocation or grant. Deny-only global rules do not prevent revocation; grants
+are deferred when such rules could affect access. Unknown rules and potentially
+applicable external allows remain conservative conflicts. Nonconflicting nodes
+are reconciled before REVOCATION_NOT_VERIFIED is emitted for affected nodes;
+resolve those conflicts and verify real access. Foreign registry entries are
+never removed by reconciliation.
 
 PnPUtil 3010 is accepted as reboot-required, not a hard failure. Installation
 still registers tasks after a first sync returning 3010. Sync and uninstall
@@ -88,10 +93,12 @@ Shared flags retained because of newly introduced external rules may be
 relinquished as KeepForeign after administrator review. A failed refresh may
 leave external policy effective; inspect resultant policy before retrying.
 
-Initial sync now precedes registration of scheduled tasks. If it fails, the
-engine and any journaled policy remain for diagnosis. Resolve the logged conflict
-and rerun the installer, or use the ownership-aware uninstaller. No new tasks
-are registered on initial sync failure. Do not deploy to an endpoint until its
+Initial sync precedes registration or replacement of scheduled tasks. Existing
+tasks are retained on failure. Engine files are replaced under the synchronization
+mutex using a staged file, then first sync runs after mutex release. Ordinary
+mutex contention is a skipped trigger; activation contention is an install
+failure. Resolve any logged conflict and retry, or use the ownership-aware
+uninstaller. No new tasks are registered on initial sync failure. Do not deploy to an endpoint until its
 policy state has been verified.
 
 ## Validation
@@ -99,7 +106,10 @@ policy state has been verified.
 The GitHub Actions Windows job is configured to run isolated HKCU registry tests under both
 Windows PowerShell and PowerShell 7. It verifies parser syntax, identical helper
 blocks, policy ownership, borrowed rules, revocation, recovery and lifecycle
-decisions. It does not change the real DeviceInstall policy or install tasks.
+decisions, and exercises production orchestration with injected first-sync,
+task-registration and policy-refresh boundaries, plus per-device conflict
+planning and wiring checks. It does not change real DeviceInstall policy or
+install tasks; these are not end-to-end hardware tests.
 
 Before merging, also use a disposable Windows 10/11 VM (and a domain-joined VM
 with representative GPO) to verify:
