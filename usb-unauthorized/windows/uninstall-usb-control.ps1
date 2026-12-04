@@ -168,6 +168,37 @@ function Initialize-UsbPolicyState($Journal,[bool]$Activate,[bool]$HasLegacyStat
     }
     return $state
 }
+# An inactive empty journal is a durable bootstrap marker. Create it before
+# copying engine files, but do not let scheduled/AR invocations activate it.
+function Prepare-UsbInstallation($Journal,[bool]$LegacyDetected,[bool]$ReviewedLegacy) {
+    $state = Read-UsbJournal $Journal
+    if ($state) {
+        if (-not $state.Active -and @($state.Entries).Count -gt 0) {
+            throw 'Incomplete uninstall; resolve ownership conflicts before reinstalling'
+        }
+        return $state
+    }
+    if ($LegacyDetected -and -not $ReviewedLegacy) {
+        throw 'LEGACY_MIGRATION_REQUIRED: reviewed legacy migration is required before installing'
+    }
+    $state = [pscustomobject]@{Version=1; Active=$false; Entries=@()}
+    Save-UsbJournal $Journal $state
+    return $state
+}
+function Get-UsbPnPOutcome([int]$ExitCode) {
+    if ($ExitCode -eq 0) { return 'Success' }
+    if ($ExitCode -eq 3010) { return 'RebootRequired' }
+    return 'Failure'
+}
+# Keep status separate from ownership. A failed status write must not erase
+# the journal or convert a failed sync into a success.
+function Save-UsbHealth($Journal,[string]$Status,[string]$Detail) {
+    Ensure-UsbRegistryKey $Journal
+    $health = [pscustomobject]@{
+        Status=$Status; Detail=$Detail; Utc=[DateTime]::UtcNow.ToString('o')
+    }
+    New-ItemProperty -LiteralPath $Journal -Name Health -PropertyType String -Value (ConvertTo-Json -InputObject $health -Compress) -Force -ErrorAction Stop | Out-Null
+}
 function Get-UsbExecutionMode($CurrentPath,$InstallPath,$ArPath,[bool]$Activate) {
     if ($CurrentPath -ieq $ArPath) {
         if ($Activate) { throw 'Active Response cannot activate policy' }
@@ -290,11 +321,20 @@ try {
         if (Test-Path -LiteralPath $path) { Remove-Item -LiteralPath $path -ErrorAction Stop; Write-Host "Removed $path" }
     }
     & pnputil.exe /scan-devices | Out-Null
-    if ($LASTEXITCODE -ne 0) { throw "Device rescan failed: $LASTEXITCODE" }
+    $code = $LASTEXITCODE
+    $outcome = Get-UsbPnPOutcome $code
+    if ($outcome -eq 'Failure') { throw "Device rescan failed: $code" }
+    if ($outcome -eq 'RebootRequired') {
+        Save-UsbHealth $journal 'UNINSTALLED_REBOOT_REQUIRED' 'Owned policy removed; rescan requires reboot; external policy may remain effective'
+        Write-Warning 'Owned policy removed; device rescan requires reboot. No automatic reboot performed.'
+        exit 3010
+    }
+    Save-UsbHealth $journal 'UNINSTALLED' 'Owned policy removed; external policy may remain effective'
     Write-Host 'Owned USB policy removed. External policies may still restrict devices.'
     exit 0
 } catch {
     Write-Warning "USB cleanup not completed: $($_.Exception.Message)"
+    if ($locked) { try { Save-UsbHealth $journal 'UNINSTALL_INCOMPLETE' $_.Exception.Message } catch { Write-Warning "Unable to persist cleanup status: $($_.Exception.Message)" } }
     exit 1
 } finally {
     if ($locked) { [void]$mutex.ReleaseMutex() }

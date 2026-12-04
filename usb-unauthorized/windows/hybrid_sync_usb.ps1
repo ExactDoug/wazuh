@@ -4,16 +4,16 @@
 #
 #     powershell -ExecutionPolicy Bypass -File .\hybrid_sync_usb.ps1
 #
-# It detects where it is running from and picks a mode automatically:
-#   INSTALL MODE - when run from anywhere EXCEPT its install path. Removes any
-#                  owned tasks only; refuses untracked legacy installations,
-#                  copies itself to C:\ProgramData\WazuhUsbSync, registers the
-#                  two scheduled tasks, runs the first sync, prints verification.
-#   SYNC MODE    - when run FROM the install path (i.e. by the scheduled tasks,
-#                  as SYSTEM). Applies the whitelist. No install side effects.
-# So the same file is both the installer and the engine, and pushing it to the
-# Wazuh manager's shared folder updates the engine fleet-wide (see CENTRAL
-# UPDATE below). Re-running it is safe and idempotent.
+# Execution modes:
+#   INSTALL MODE - run an elevated distribution copy outside both the install
+#                  path and the Active Response bin path. Prepares an ownership
+#                  journal, copies engine files, runs first sync, registers tasks.
+#   SYNC MODE    - the installed copy or Active Response bin copy. Neither
+#                  automatically adopts legacy policy; only the installed copy
+#                  may receive -ActivatePolicy from the explicit installer.
+# For a reviewed legacy v3 migration, see POLICY-OWNERSHIP-RECOVERY.md.
+# Do NOT publish this ownership-aware release to the old fleet's shared engine
+# filename until hosts have been migrated. Old engines lack this release's gate.
 #
 # WHAT IT ENFORCES: the Windows Device Installation Restrictions policy, scoped
 # to USB MASS STORAGE ONLY. Keyboards, mice, cameras, Bluetooth, hubs, printers
@@ -50,11 +50,13 @@
 # for that VID:PID (present or not) and remembered in a local cache, so a
 # whitelisted drive keeps working even while unplugged and across port moves.
 #
-# CENTRAL UPDATE: if the manager pushes a newer copy of this script to the
-# shared folder, a sync-mode run copies it over the installed one; the new
-# version runs from the next trigger. No GitHub, no reinstall.
+# CENTRAL UPDATE: ownership-aware, active installations accept compatible
+# manager-pushed updates. Legacy deployments require explicit migration first.
 
-param([switch]$ActivatePolicy)
+param(
+    [switch]$ActivatePolicy,
+    [switch]$ReviewedLegacyMigration
+)
 
 $journal = "HKLM:\SOFTWARE\WazuhUsbSync"
 $regPath = "HKLM:\SOFTWARE\Policies\Microsoft\Windows\DeviceInstall\Restrictions"
@@ -218,6 +220,37 @@ function Initialize-UsbPolicyState($Journal,[bool]$Activate,[bool]$HasLegacyStat
     }
     return $state
 }
+# An inactive empty journal is a durable bootstrap marker. Create it before
+# copying engine files, but do not let scheduled/AR invocations activate it.
+function Prepare-UsbInstallation($Journal,[bool]$LegacyDetected,[bool]$ReviewedLegacy) {
+    $state = Read-UsbJournal $Journal
+    if ($state) {
+        if (-not $state.Active -and @($state.Entries).Count -gt 0) {
+            throw 'Incomplete uninstall; resolve ownership conflicts before reinstalling'
+        }
+        return $state
+    }
+    if ($LegacyDetected -and -not $ReviewedLegacy) {
+        throw 'LEGACY_MIGRATION_REQUIRED: reviewed legacy migration is required before installing'
+    }
+    $state = [pscustomobject]@{Version=1; Active=$false; Entries=@()}
+    Save-UsbJournal $Journal $state
+    return $state
+}
+function Get-UsbPnPOutcome([int]$ExitCode) {
+    if ($ExitCode -eq 0) { return 'Success' }
+    if ($ExitCode -eq 3010) { return 'RebootRequired' }
+    return 'Failure'
+}
+# Keep status separate from ownership. A failed status write must not erase
+# the journal or convert a failed sync into a success.
+function Save-UsbHealth($Journal,[string]$Status,[string]$Detail) {
+    Ensure-UsbRegistryKey $Journal
+    $health = [pscustomobject]@{
+        Status=$Status; Detail=$Detail; Utc=[DateTime]::UtcNow.ToString('o')
+    }
+    New-ItemProperty -LiteralPath $Journal -Name Health -PropertyType String -Value (ConvertTo-Json -InputObject $health -Compress) -Force -ErrorAction Stop | Out-Null
+}
 function Get-UsbExecutionMode($CurrentPath,$InstallPath,$ArPath,[bool]$Activate) {
     if ($CurrentPath -ieq $ArPath) {
         if ($Activate) { throw 'Active Response cannot activate policy' }
@@ -343,16 +376,23 @@ function Write-Log($message) {
     } catch { }
 }
 
+function Write-UsbHealth([string]$Status,[string]$Detail) {
+    Write-Log "USB_POLICY_STATUS=$Status $Detail"
+    try { Save-UsbHealth $journal $Status $Detail }
+    catch { Write-Warning "USB policy health persistence failed: $($_.Exception.Message)" }
+}
+
 function Test-IsAdmin {
     ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole(
         [Security.Principal.WindowsBuiltInRole]::Administrator)
 }
 
 # ============================================================================
-# MODE DETECTION - installed copy runs the engine, any other copy installs it
+# MODE DETECTION - installed and Active Response copies sync; distribution copies install
 # ============================================================================
 $arPath = 'C:\Program Files (x86)\ossec-agent\active-response\bin\hybrid_sync_usb.ps1'
 $amInstalledCopy = (Get-UsbExecutionMode $PSCommandPath $installPath $arPath ([bool]$ActivatePolicy)) -eq 'Sync'
+if ($amInstalledCopy -and $ReviewedLegacyMigration) { throw 'Run reviewed migration from an elevated distribution copy, not a sync path' }
 
 if (-not $amInstalledCopy) {
 
@@ -363,15 +403,22 @@ if (-not $amInstalledCopy) {
         exit 1
     }
 
-    # Do not claim unknown legacy settings or enable unrelated disabled devices.
+    # Legacy v1/v2 watchers require manual retirement. For v3, an operator
+    # may explicitly migrate after reviewing and preserving external policy.
+    # Never infer ownership from a legacy registry value or a cached device.
     try {
         $existing = Read-UsbJournal $journal
-        if (-not $existing -and ((Test-Path $installPath) -or (Test-Path $stateFile) -or (Test-Path $cacheFile) -or
-            (Test-Path 'C:\ProgramData\Wazuh\hybrid_sync_usb_v2.ps1') -or
-            (Get-ScheduledTask -TaskName 'Wazuh Hybrid USB Sync' -ErrorAction SilentlyContinue) -or
-            (Get-ScheduledTask -TaskName $taskSync -ErrorAction SilentlyContinue) -or
-            (Get-ScheduledTask -TaskName $taskPlug -ErrorAction SilentlyContinue))) {
-            throw 'Legacy installation without ownership metadata: manual policy review required.'
+        $older = (Test-Path 'C:\ProgramData\Wazuh\hybrid_sync_usb_v2.ps1') -or
+            [bool](Get-ScheduledTask -TaskName 'Wazuh Hybrid USB Sync' -ErrorAction SilentlyContinue)
+        if ($older) { throw 'LEGACY_MIGRATION_REQUIRED: retire the v1/v2 installation and watcher manually before proceeding' }
+        $legacy = (Test-Path $installPath) -or (Test-Path $stateFile) -or (Test-Path $cacheFile) -or
+            (Test-Path $arPath) -or [bool](Get-ScheduledTask -TaskName $taskSync -ErrorAction SilentlyContinue) -or
+            [bool](Get-ScheduledTask -TaskName $taskPlug -ErrorAction SilentlyContinue)
+        if (-not $existing -and $legacy -and -not $ReviewedLegacyMigration) {
+            throw 'LEGACY_MIGRATION_REQUIRED: review existing policy and run the documented migration'
+        }
+        if ($existing -and -not $existing.Active -and @($existing.Entries).Count -gt 0) {
+            throw 'Incomplete uninstall; resolve ownership conflicts before reinstalling'
         }
         foreach ($tn in @($taskSync,$taskPlug)) {
             $task = Get-ScheduledTask -TaskName $tn -ErrorAction SilentlyContinue
@@ -380,11 +427,29 @@ if (-not $amInstalledCopy) {
                 Unregister-ScheduledTask -InputObject $task -Confirm:$false -ErrorAction Stop
             }
         }
-    } catch { Write-Log "INSTALL FAILED: $($_.Exception.Message)"; exit 1 }
+        # Serialize journal preparation with sync/uninstall. Release before
+        # first sync, which must acquire the same mutex in its child process.
+        $installMutex = New-Object System.Threading.Mutex($false, 'Global\WazuhUsbSyncV3')
+        $installLocked = $false
+        try {
+            try { $installLocked = $installMutex.WaitOne(30000) }
+            catch [System.Threading.AbandonedMutexException] { $installLocked = $true }
+            if (-not $installLocked) { throw 'USB synchronization still running; retry installation' }
+            $null = Prepare-UsbInstallation $journal ([bool]$legacy) ([bool]$ReviewedLegacyMigration)
+        } finally {
+            if ($installLocked) { [void]$installMutex.ReleaseMutex() }
+            $installMutex.Dispose()
+        }
+    } catch {
+        $status = if ($_.Exception.Message -like 'LEGACY_MIGRATION_REQUIRED:*') { 'LEGACY_MIGRATION_REQUIRED' } else { 'INSTALL_INCOMPLETE' }
+        Write-UsbHealth $status $_.Exception.Message
+        exit 1
+    }
 
     # [3] install self ------------------------------------------------------
     if (-not (Test-Path $workDir)) { New-Item -ItemType Directory -Path $workDir -Force | Out-Null }
-    Copy-Item -Path $PSCommandPath -Destination $installPath -Force
+    try { Copy-Item -LiteralPath $PSCommandPath -Destination $installPath -Force -ErrorAction Stop }
+    catch { Write-UsbHealth 'INSTALL_INCOMPLETE' $_.Exception.Message; exit 1 }
     Write-Host "[3] installed engine -> $installPath"
 
     # [3b] self-bootstrap Active Response: copy self to active-response\bin\ so
@@ -404,10 +469,12 @@ if (-not $amInstalledCopy) {
     # First sync before registering any scheduled task.
     Write-Host "[4] running first sync..." -ForegroundColor Cyan
     & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $installPath -ActivatePolicy
-    if ($LASTEXITCODE -ne 0) {
-        Write-Log "INSTALL INCOMPLETE: first sync failed; no new scheduled tasks registered. Engine and any journaled policy remain. Review log and recovery documentation; rerun installer after resolving the conflict, or run ownership-aware uninstall."
+    if ($LASTEXITCODE -notin @(0,3010)) {
+        Write-Log "INSTALL INCOMPLETE: first sync failed; no new scheduled tasks registered. Engine and journal remain. Review USB_POLICY_STATUS in the log/registry and recovery documentation; retry or uninstall."
         exit 1
     }
+
+    $firstSyncReboot = ($LASTEXITCODE -eq 3010)
 
     # [4] scheduled tasks (SYSTEM) -----------------------------------------
     # WHY Task Scheduler and not a Wazuh <wodle name="command">:
@@ -465,6 +532,7 @@ if (-not $amInstalledCopy) {
     Write-Host "DONE. Sync completed; review log for policy conflicts." -ForegroundColor Green
     Write-Host "Existing external policies have not been removed."
     Write-Host "Log: $localLog"
+    if ($firstSyncReboot) { Write-Warning "Reboot required to complete device reconciliation; no automatic reboot performed."; exit 3010 }
     exit 0
 }
 
@@ -484,7 +552,13 @@ if (-not (Test-Path $workDir)) { New-Item -ItemType Directory -Path $workDir -Fo
 
 try {
     $policyState = Initialize-UsbPolicyState $journal ([bool]$ActivatePolicy) ((Test-Path $stateFile) -or (Test-Path $cacheFile))
-} catch { Write-Log "POLICY NOT APPLIED: $($_.Exception.Message)"; exit 1 }
+} catch {
+    # A v3 engine may already have overwritten itself before this release
+    # gets control. Preserve policy and report that enforcement is stale.
+    $status = if ($_.Exception.Message -like 'Missing ownership journal:*') { 'LEGACY_MIGRATION_REQUIRED' } else { 'POLICY_NOT_APPLIED' }
+    Write-UsbHealth $status "$($_.Exception.Message); whitelist enforcement not verified"
+    exit 1
+}
 
 # ---- central self-update from the manager-pushed shared copy ----
 # Only ever runs in sync mode, so it can never overwrite the copy you launched
@@ -572,6 +646,14 @@ Set-Content -Path $cacheFile -Value $union -Encoding ascii
 
 $allowInstances = @(Get-ValidUsbInstanceIds (@($union | ForEach-Object { ($_ -split '\|')[1] }) + @($directInstances)) | Select-Object -Unique)
 
+# Snapshot the relevant revocations before mutating the journal. External
+# rules may authorize devices independently; don't remove their devnodes.
+$revokedOwned = @($policyState.Entries | Where-Object {
+    $_.Section -eq 'AllowInstanceIDs' -and $_.Value -notin $allowInstances
+} | ForEach-Object { $_.Value })
+$notRequestedStorage = @($allUsbNodes | Where-Object {
+    (Test-IsUsbStorageNode $_) -and $_.InstanceId -notin $allowInstances
+} | ForEach-Object { $_.InstanceId } | Select-Object -Unique)
 # ---- apply only owned registry policy values ----
 try {
     Sync-OwnedUsbPolicy $regPath $journal $policyState $allowInstances
@@ -580,10 +662,10 @@ try {
     Assert-UsbPolicyReadback $regPath $policyState $allowInstances
     $foreign = @(Get-ForeignUsbPolicy $regPath $policyState -IgnoreCompatible -Allowed $allowInstances)
     if ($foreign.Count -gt 0) {
-        Write-Log "WARNING: foreign device policy preserved ($($foreign -join ', ')); skipping automatic devnode removal to avoid interfering with it. Effective access may differ."
+        Write-UsbHealth 'REVOCATION_NOT_VERIFIED' "Foreign device policy preserved ($($foreign -join ', ')); device reconciliation skipped. Revoked owned instance IDs: [$($revokedOwned -join '; ')]. Non-requested storage nodes potentially affected: [$($notRequestedStorage -join '; ')]. These devices may remain usable; administrator review required."
         exit 1
     }
-} catch { Write-Log "POLICY NOT VERIFIED: $($_.Exception.Message)"; exit 1 }
+} catch { Write-UsbHealth 'POLICY_NOT_VERIFIED' "$($_.Exception.Message); revoked owned instance IDs: [$($revokedOwned -join '; ')]; device access not verified"; exit 1 }
 
 # ---- reconcile plugged/cached devices with the new policy ----
 # Windows enforces at INSTALL time only, so flip state ourselves:
@@ -606,20 +688,31 @@ foreach ($dev in $allUsbNodes) {
 $purge = @($purge | Select-Object -Unique)
 $rescan = $false
 $reconcileFailed = $false
+$rebootRequired = $false
 foreach ($id in $purge) {
     & pnputil /remove-device "$id" 2>&1 | Out-Null
-    if ($LASTEXITCODE -ne 0) { Write-Log "Device removal failed ($LASTEXITCODE): $id"; $reconcileFailed = $true; continue }
+    $code = $LASTEXITCODE
+    $outcome = Get-UsbPnPOutcome $code
+    if ($outcome -eq 'Failure') { Write-Log "Device removal failed ($code): $id"; $reconcileFailed = $true; continue }
+    if ($outcome -eq 'RebootRequired') { $rebootRequired = $true; Write-Log "Device removal requires reboot: $id" }
     if ($presentIds[$id.ToUpper()]) { $rescan = $true }
     Write-Log "re-triggered devnode: $id"
 }
 if ($rescan) {
     & pnputil /scan-devices 2>&1 | Out-Null
-    if ($LASTEXITCODE -ne 0) { Write-Log "Device rescan failed ($LASTEXITCODE)"; $reconcileFailed = $true }
+    $code = $LASTEXITCODE
+    $outcome = Get-UsbPnPOutcome $code
+    if ($outcome -eq 'Failure') { Write-Log "Device rescan failed ($code)"; $reconcileFailed = $true }
+    if ($outcome -eq 'RebootRequired') { $rebootRequired = $true; Write-Log 'Device rescan requires reboot' }
 }
-if ($reconcileFailed) { exit 1 }
+if ($reconcileFailed) { Write-UsbHealth 'RECONCILIATION_FAILED' "One or more PnP operations failed; hardware access not verified; reboot requested=$rebootRequired"; exit 1 }
+if ($rebootRequired) { Write-UsbHealth 'REBOOT_REQUIRED' "Policy read back; reboot needed to complete device reconciliation; hardware access not verified"; exit 3010 }
+Write-UsbHealth 'REGISTRY_VERIFIED' "Policy read back and requested PnP operations completed; hardware access not independently verified"
+exit 0
 
-Write-Log "Registry policy read back; hardware access not independently verified."
-
+} catch {
+    Write-UsbHealth 'SYNC_FAILED' "$($_.Exception.Message); hardware access not verified"
+    exit 1
 } finally {
     if ($gotMutex) { [void]$mutex.ReleaseMutex() }
     $mutex.Dispose()

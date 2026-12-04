@@ -156,6 +156,32 @@ try {
     Assert-True ((Get-UsbExecutionMode 'C:\Other\engine.ps1' 'C:\Installed\engine.ps1' 'C:\AR\engine.ps1' $false) -eq 'Install') 'external path installs'
     Assert-True (Test-UsbSharedEngine $first.Value) 'current ownership marker accepted'
     Assert-True (-not (Test-UsbSharedEngine 'legacy engine')) 'legacy self-update refused'
+    # Legacy migration and failed-first-install retry: never claim live policy.
+    $journal = "$base\migration\Journal"; $root = "$base\migration\Restrictions"
+    Set-NewUsbValue $root 'DenyDeviceIDs' 'DWord' 1
+    Assert-Throws { Prepare-UsbInstallation $journal $true $false } 'unreviewed legacy migration refused'
+    Assert-True ($null -eq (Read-UsbJournal $journal)) 'refusal did not create ownership'
+    $state = Prepare-UsbInstallation $journal $true $true
+    Assert-True (-not $state.Active -and @($state.Entries).Count -eq 0) 'reviewed migration creates inactive empty journal'
+    Assert-True ((Get-UsbValue $root 'DenyDeviceIDs').Value -eq 1) 'legacy policy remains unchanged'
+    $state = Prepare-UsbInstallation $journal $true $false
+    Assert-True (-not $state.Active) 'retry after engine copy failure allowed'
+    Assert-Throws { Initialize-UsbPolicyState $journal $false $true } 'scheduled sync cannot activate prepared journal'
+    $state = Initialize-UsbPolicyState $journal $true $true
+    Assert-True $state.Active 'explicit installation activates prepared journal even with legacy artifacts'
+    $journal = "$base\freshretry\Journal"
+    $state = Prepare-UsbInstallation $journal $false $false
+    Assert-True (-not $state.Active) 'fresh installer prepares journal before copying'
+    $state = Prepare-UsbInstallation $journal $true $false
+    Assert-True (-not $state.Active) 'fresh retry does not misclassify its own copy as legacy'
+    Assert-True ((Get-UsbPnPOutcome 0) -eq 'Success') 'PnP success'
+    Assert-True ((Get-UsbPnPOutcome 3010) -eq 'RebootRequired') 'PnP reboot required is not failure'
+    Assert-True ((Get-UsbPnPOutcome 5) -eq 'Failure') 'PnP real error remains failure'
+    $beforeHealth = (Get-UsbValue $journal 'Ownership').Value
+    Save-UsbHealth $journal 'LEGACY_MIGRATION_REQUIRED' 'test signal'
+    $health = ConvertFrom-Json -InputObject (Get-UsbValue $journal 'Health').Value
+    Assert-True ($health.Status -eq 'LEGACY_MIGRATION_REQUIRED') 'machine-readable health persisted'
+    Assert-True ((Get-UsbValue $journal 'Ownership').Value -ceq $beforeHealth) 'health does not change ownership'
     Write-Host 'PASS: ownership regression tests' -ForegroundColor Green
 } finally {
     if (Test-Path -LiteralPath $base) { Remove-Item -LiteralPath $base -Recurse -Force }

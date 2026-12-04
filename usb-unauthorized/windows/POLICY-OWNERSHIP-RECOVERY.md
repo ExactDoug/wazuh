@@ -7,6 +7,57 @@ subsequently removed from the whitelist remains an external policy conflict:
 the engine cannot revoke someone else's rule, and reports failure rather than
 claiming effective enforcement. Other conflicting policies are also preserved.
 
+## Legacy rollout: do not auto-update an unreviewed fleet
+
+The old v3 engine will copy any manager-pushed file with its old shared
+filename. It cannot know about the new ownership journal. Do not place this
+release at that filename for a legacy fleet. Stage the release under a separate
+name/location and migrate a pilot endpoint first. Inventory endpoints with
+legacy v3 tasks or files but no valid ownership journal.
+
+For each reviewed v3 endpoint, back up the existing policy and identify its
+provenance. Retire any old v1/v2 watcher before proceeding. Stop conflicting
+legacy automation; remove only individually verified obsolete legacy values
+under administrator control. Preserve third-party policy. If provenance is
+uncertain, do not delete or claim those values. Run the distribution copy
+from an elevated session outside the installed path and Active Response bin:
+
+    .\hybrid_sync_usb.ps1 -ReviewedLegacyMigration
+
+This explicit migration creates an empty inactive journal before copying the
+engine, then activates it during first sync. Existing matching values are
+borrowed, not owned, so they will not be removed by uninstall. Unrequested
+external allowances or incompatible global flags can still block verified
+enforcement; resolve those conflicts before approving the endpoint.
+An interrupted installation with a prepared journal can be retried normally.
+No v1/v2 watcher migration is automatic.
+
+The Active Response bin and installed engine paths are sync-only. They do not
+perform installation or legacy adoption. Use a distribution copy for installs.
+
+### Fleet health
+
+The engine emits stable log tokens USB_POLICY_STATUS=LEGACY_MIGRATION_REQUIRED,
+POLICY_NOT_APPLIED, REVOCATION_NOT_VERIFIED, POLICY_NOT_VERIFIED,
+RECONCILIATION_FAILED, SYNC_FAILED, REBOOT_REQUIRED or REGISTRY_VERIFIED.
+The most recent status, detail and UTC timestamp are also stored as a JSON
+string in HKLM:\SOFTWARE\WazuhUsbSync, value Health. Monitor both the
+timestamp and status via RMM, or collect usb-sync.log in Wazuh and alert on
+failure tokens. A missing or stale health value is not evidence of success.
+For a legacy engine that already self-updated without a journal, the next
+trigger reports LEGACY_MIGRATION_REQUIRED and exits nonzero; existing policy
+is left intact, but whitelist enforcement may be stale. Do not treat this
+as compliant. A borrowed authorization that was revoked or any other foreign
+policy conflict reports REVOCATION_NOT_VERIFIED, including revoked owned
+instances and non-requested storage nodes potentially still usable. This
+deliberately avoids removing another administrator's device nodes. Resolve
+the external policy and rerun sync; verify real access before declaring success.
+
+PnPUtil 3010 is accepted as reboot-required, not a hard failure. Installation
+still registers tasks after a first sync returning 3010. Sync and uninstall
+return 3010 and report the pending reboot; no automatic reboot is performed.
+REGISTRY_VERIFIED is not proof of physical USB access.
+
 ## Interrupted ownership writes and partial cleanup
 
 Run in an elevated PowerShell session. Inspect the journal (read-only):
@@ -45,7 +96,7 @@ policy state has been verified.
 
 ## Validation
 
-The GitHub Actions Windows matrix runs isolated HKCU registry tests under both
+The GitHub Actions Windows job is configured to run isolated HKCU registry tests under both
 Windows PowerShell and PowerShell 7. It verifies parser syntax, identical helper
 blocks, policy ownership, borrowed rules, revocation, recovery and lifecycle
 decisions. It does not change the real DeviceInstall policy or install tasks.
