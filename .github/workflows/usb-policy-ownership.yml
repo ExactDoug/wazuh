@@ -1,0 +1,29 @@
+name: USB policy ownership tests
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - 'usb-unauthorized/windows/**'
+      - '.github/workflows/usb-policy-ownership.yml'
+  push:
+    branches:
+      - 'fix/1-owned-usb-policy-cleanup'
+      - 'git-home'
+    paths:
+      - 'usb-unauthorized/windows/**'
+      - '.github/workflows/usb-policy-ownership.yml'
+permissions:
+  contents: read
+jobs:
+  registry-tests:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Windows PowerShell 5.1 regression tests
+        shell: powershell
+        run: ./usb-unauthorized/windows/test-usb-policy-ownership.ps1
+      - name: PowerShell 7 regression tests
+        if: ${{ always() && !cancelled() }}
+        shell: pwsh
+        run: ./usb-unauthorized/windows/test-usb-policy-ownership.ps1
