@@ -1,4 +1,9 @@
 #Requires -RunAsAdministrator
+param(
+    [ValidateSet('Root','DenyDeviceIDs','AllowInstanceIDs')][string]$ResolveRecordSection,
+    [string]$ResolveRecordName,
+    [ValidateSet('ConfirmOwned','KeepForeign')][string]$ResolveRecordAs
+)
 $ErrorActionPreference = 'Stop'
 $regPath = "HKLM:\SOFTWARE\Policies\Microsoft\Windows\DeviceInstall\Restrictions"
 $journal = "HKLM:\SOFTWARE\WazuhUsbSync"
@@ -68,13 +73,26 @@ function Save-UsbJournal($Journal,$State) {
 function Find-UsbOwner($State,$Section,$Name) {
     $State.Entries | Where-Object { $_.Section -eq $Section -and $_.Name -eq $Name } | Select-Object -First 1
 }
-function Get-ForeignUsbPolicy($Root,$State) {
+function Get-ForeignUsbPolicy {
+    param($Root,$State,[switch]$IgnoreCompatible,[string[]]$Allowed=@())
     foreach ($section in @('Root','DenyDeviceIDs','AllowInstanceIDs')) {
         $path = Get-UsbPath $Root $section
         if (-not (Test-Path -LiteralPath $path -ErrorAction Stop)) { continue }
         foreach ($name in (Get-Item -LiteralPath $path -ErrorAction Stop).GetValueNames()) {
             $owner = Find-UsbOwner $State $section $name
-            if (-not $owner -or -not (Test-UsbMatch (Get-UsbValue $path $name) $owner.Kind $owner.Value)) { "$section\$name" }
+            $current = Get-UsbValue $path $name
+            if ($owner -and (Test-UsbMatch $current $owner.Kind $owner.Value)) { continue }
+            # Compatible existing values are borrowed for enforcement, NOT owned.
+            # A formerly requested external allow becomes a conflict on revocation.
+            if ($IgnoreCompatible -and -not $owner) {
+                if ($section -eq 'Root' -and $name -in @('DenyDeviceIDs','DenyDeviceIDsRetroactive','AllowDenyLayered','AllowInstanceIDs') -and
+                    (Test-UsbMatch $current 'DWord' 1)) { continue }
+                if ($name -match '^[1-9][0-9]*$' -and $current.Kind -eq 'String') {
+                    if ($section -eq 'DenyDeviceIDs' -and $current.Value -ieq 'USB\Class_08') { continue }
+                    if ($section -eq 'AllowInstanceIDs' -and $Allowed -contains $current.Value) { continue }
+                }
+            }
+            "$section\$name"
         }
         foreach ($child in @(Get-ChildItem -LiteralPath $path -ErrorAction Stop)) {
             if ($section -ne 'Root' -or $child.PSChildName -notin @('DenyDeviceIDs','AllowInstanceIDs')) { "$section\$($child.PSChildName)" }
@@ -117,26 +135,91 @@ function Add-UsbListItem($Root,$Journal,$State,$Section,[string]$Value) {
     while ($names -contains [string]$i) { $i++ }
     Add-OwnedUsbValue $Root $Journal $State $Section ([string]$i) 'String' $Value
 }
+function Get-ValidUsbInstanceIds([string[]]$Allowed) {
+    foreach ($id in @($Allowed)) {
+        if ($id -match '^USB\\VID_[0-9A-F]{4}&PID_[0-9A-F]{4}(&MI_[0-9A-F]{2})?\\[^\\|\r\n]+$') { $id.ToUpperInvariant() }
+        else { Write-Warning "Ignoring invalid USB instance ID: $id" }
+    }
+}
+# Explicit operator recovery, never guesses ownership or edits policy itself.
+function Resolve-UsbOwnershipRecord($Root,$Journal,$State,$Section,$Name,$Disposition) {
+    $entry = Find-UsbOwner $State $Section $Name
+    if (-not $entry) { throw "No ownership record: $Section\$Name" }
+    if ($Disposition -eq 'ConfirmOwned') {
+        if (-not (Test-UsbMatch (Get-UsbValue (Get-UsbPath $Root $Section) $Name) $entry.Kind $entry.Value)) {
+            throw 'Cannot confirm ownership: live value differs from recorded value'
+        }
+        $entry.Pending = $false
+    } elseif ($Disposition -eq 'KeepForeign') {
+        $State.Entries = @($State.Entries | Where-Object { $_.Section -ne $Section -or $_.Name -ne $Name })
+    } else { throw 'Choose ConfirmOwned or KeepForeign' }
+    Save-UsbJournal $Journal $State
+}
+function Initialize-UsbPolicyState($Journal,[bool]$Activate,[bool]$HasLegacyState) {
+    $state = Read-UsbJournal $Journal
+    if (-not $state) {
+        if (-not $Activate -or $HasLegacyState) { throw 'Missing ownership journal: explicit fresh install or manual legacy review required' }
+        $state = [pscustomobject]@{Version=1; Active=$true; Entries=@()}
+        Save-UsbJournal $Journal $state
+    } elseif (-not $state.Active) {
+        if (-not $Activate -or @($state.Entries).Count -gt 0) { throw 'Inactive or incomplete uninstall; resolve ownership conflicts before reinstalling' }
+        $state.Active = $true
+        Save-UsbJournal $Journal $state
+    }
+    return $state
+}
+function Get-UsbExecutionMode($CurrentPath,$InstallPath,$ArPath,[bool]$Activate) {
+    if ($CurrentPath -ieq $ArPath) {
+        if ($Activate) { throw 'Active Response cannot activate policy' }
+        return 'Sync'
+    }
+    if ($CurrentPath -ieq $InstallPath) { return 'Sync' }
+    return 'Install'
+}
+function Test-UsbSharedEngine([string]$Content) {
+    return ($Content -match '(?m)^# BEGIN USB_POLICY_OWNERSHIP_V1\s*$' -and
+        $Content -match '(?m)^# END USB_POLICY_OWNERSHIP_V1\s*$')
+}
+function Assert-UsbPolicyReadback($Root,$State,[string[]]$Allowed) {
+    foreach ($flag in @('DenyDeviceIDs','DenyDeviceIDsRetroactive','AllowDenyLayered','AllowInstanceIDs')) {
+        if (-not (Test-UsbMatch (Get-UsbValue $Root $flag) 'DWord' 1)) { throw "Policy refresh changed required flag: $flag" }
+    }
+    foreach ($entry in @($State.Entries)) {
+        if (-not (Test-UsbMatch (Get-UsbValue (Get-UsbPath $Root $entry.Section) $entry.Name) $entry.Kind $entry.Value)) {
+            throw "Policy refresh changed owned value: $($entry.Section)\$($entry.Name)"
+        }
+    }
+    foreach ($section in @('DenyDeviceIDs','AllowInstanceIDs')) {
+        $expected = if ($section -eq 'DenyDeviceIDs') { @('USB\Class_08') } else { $Allowed }
+        $path = Get-UsbPath $Root $section
+        $actual = @()
+        if (Test-Path -LiteralPath $path -ErrorAction Stop) {
+            $actual = @((Get-Item -LiteralPath $path -ErrorAction Stop).GetValueNames() | ForEach-Object {
+                $value = Get-UsbValue $path $_
+                if ($_ -match '^[1-9][0-9]*$' -and $value.Kind -eq 'String') { $value.Value }
+            })
+        }
+        foreach ($id in $expected) { if ($actual -notcontains $id) { throw "Missing required entry after policy refresh: $id" } }
+    }
+}
 function Sync-OwnedUsbPolicy($Root,$Journal,$State,[string[]]$Allowed) {
     if (-not $State.Active) { throw 'Inactive ownership journal; explicit installation required' }
+    $Allowed = @(Get-ValidUsbInstanceIds $Allowed | Select-Object -Unique)
     foreach ($entry in @($State.Entries)) {
         $current = Get-UsbValue (Get-UsbPath $Root $entry.Section) $entry.Name
         if (-not (Test-UsbMatch $current $entry.Kind $entry.Value)) {
-            if ($entry.Pending -and -not $current) { Remove-OwnedUsbValue $Root $Journal $State $entry }
+            if (-not $current) { Remove-OwnedUsbValue $Root $Journal $State $entry }
             else { throw "Ownership conflict: $($entry.Section)\$($entry.Name)" }
         } elseif ($entry.Pending) {
-            throw "Pending write has uncertain ownership: $($entry.Section)\$($entry.Name)"
+            throw "Pending write has uncertain ownership: $($entry.Section)\$($entry.Name). Use documented ResolveRecord recovery."
         }
     }
     $flags = @('DenyDeviceIDs','DenyDeviceIDsRetroactive','AllowDenyLayered','AllowInstanceIDs')
-    $foreign = @(Get-ForeignUsbPolicy $Root $State)
+    $foreign = @(Get-ForeignUsbPolicy $Root $State -IgnoreCompatible -Allowed $Allowed)
     foreach ($flag in $flags) {
         $current = Get-UsbValue $Root $flag
         if ($current -and -not (Test-UsbMatch $current 'DWord' 1)) { throw "Conflicting existing shared flag: $flag" }
         if (-not $current -and $foreign.Count -gt 0) { throw "Cannot enable shared flag $flag with existing foreign policies: $($foreign -join ', ')" }
-    }
-    foreach ($id in @($Allowed)) {
-        if ($id -notmatch '^USB\\VID_[0-9A-F]{4}&PID_[0-9A-F]{4}(&MI_[0-9A-F]{2})?\\.+$') { throw "Invalid instance ID: $id" }
     }
     Add-UsbListItem $Root $Journal $State 'DenyDeviceIDs' 'USB\Class_08'
     foreach ($flag in $flags) { Add-OwnedUsbValue $Root $Journal $State 'Root' $flag 'DWord' 1 }
@@ -176,6 +259,12 @@ try {
     if (-not $locked) { throw 'USB synchronization still running; retry cleanup' }
     $state = Read-UsbJournal $journal
     if (-not $state) { throw 'No ownership journal; policies and legacy files preserved. Manual review required.' }
+    if ($ResolveRecordSection -or $ResolveRecordName -or $ResolveRecordAs) {
+        if (-not ($ResolveRecordSection -and $ResolveRecordName -and $ResolveRecordAs)) { throw 'Supply all three ResolveRecord parameters' }
+        Resolve-UsbOwnershipRecord $regPath $journal $state $ResolveRecordSection $ResolveRecordName $ResolveRecordAs
+        Write-Host 'Ownership metadata updated; device policy was not changed. Run sync or uninstall again.'
+        exit 0
+    }
     $state.Active = $false
     Save-UsbJournal $journal $state
     foreach ($name in @('Wazuh USB Sync v3','Wazuh USB Sync v3 OnPlug')) {

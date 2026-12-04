@@ -101,6 +101,61 @@ try {
     Assert-True ((Get-UsbValue "$root\DenyDeviceIDs" '1').Value -eq 'USB\Class_08') 'uncertain value preserved'
     Set-ItemProperty -LiteralPath $journal -Name Ownership -Value '{"Version":999}'
     Assert-Throws { Read-UsbJournal $journal } 'invalid metadata rejected'
+    # Compatible borrowed values must not inhibit reconciliation or become owned.
+    $root = "$base\borrowed\Restrictions"; $journal = "$base\borrowed\Journal"
+    foreach ($flag in $flags) { Set-NewUsbValue $root $flag 'DWord' 1 }
+    Set-NewUsbValue "$root\DenyDeviceIDs" '1' 'String' 'USB\Class_08'
+    Set-NewUsbValue "$root\AllowInstanceIDs" '1' 'String' $idC
+    $state = New-State
+    Sync-OwnedUsbPolicy $root $journal $state @($idA,$idC)
+    Assert-True (@(Get-ForeignUsbPolicy $root $state -IgnoreCompatible -Allowed @($idA,$idC)).Count -eq 0) 'compatible borrowed rules permit reconcile'
+    Assert-True (@($state.Entries).Count -eq 1) 'only new allow owned'
+    Assert-UsbPolicyReadback $root $state @($idA,$idC)
+    Sync-OwnedUsbPolicy $root $journal $state @($idB,'INVALID')
+    Assert-True (@($state.Entries).Count -eq 1) 'malformed entry did not prevent revocation'
+    Assert-True (@(Get-ForeignUsbPolicy $root $state -IgnoreCompatible -Allowed @($idB)).Count -eq 1) 'revoked borrowed allow reported as foreign'
+    Assert-UsbPolicyReadback $root $state @($idB)
+    Set-ItemProperty -LiteralPath $root -Name AllowDenyLayered -Value 0
+    Assert-Throws { Assert-UsbPolicyReadback $root $state @($idB) } 'GPO readback drift detected'
+    Set-ItemProperty -LiteralPath $root -Name AllowDenyLayered -Value 1
+    $result = Undo-OwnedUsbPolicy $root $journal $state
+    Assert-True ($result.Errors.Count -eq 0) 'borrowed cleanup succeeds'
+    Assert-True ((Get-UsbValue "$root\AllowInstanceIDs" '1').Value -eq $idC) 'borrowed allow still present'
+
+    # Explicit recovery of an ambiguous journal record never changes live policy.
+    $root = "$base\repair\Restrictions"; $journal = "$base\repair\Journal"
+    $state = New-State
+    $state.Entries = @([pscustomobject]@{Section='DenyDeviceIDs'; Name='1'; Kind='String'; Value='USB\Class_08'; Pending=$true})
+    Save-UsbJournal $journal $state
+    Set-NewUsbValue "$root\DenyDeviceIDs" '1' 'String' 'USB\Class_08'
+    Resolve-UsbOwnershipRecord $root $journal $state 'DenyDeviceIDs' '1' 'ConfirmOwned'
+    Assert-True (-not (Read-UsbJournal $journal).Entries[0].Pending) 'confirmed record no longer pending'
+    $result = Undo-OwnedUsbPolicy $root $journal $state
+    Assert-True ($result.Errors.Count -eq 0) 'confirmed record can be cleaned up'
+    Assert-True (-not (Get-UsbValue "$root\DenyDeviceIDs" '1')) 'confirmed owned value removed'
+    $state = New-State
+    $state.Entries = @([pscustomobject]@{Section='DenyDeviceIDs'; Name='1'; Kind='String'; Value='USB\Class_08'; Pending=$true})
+    Save-UsbJournal $journal $state
+    Set-NewUsbValue "$root\DenyDeviceIDs" '1' 'String' 'USB\Class_08'
+    Resolve-UsbOwnershipRecord $root $journal $state 'DenyDeviceIDs' '1' 'KeepForeign'
+    Assert-True (@((Read-UsbJournal $journal).Entries).Count -eq 0) 'foreign record relinquished'
+    Assert-True ((Get-UsbValue "$root\DenyDeviceIDs" '1').Value -eq 'USB\Class_08') 'foreign value untouched'
+
+    # Lifecycle decisions are exercised without touching scheduled tasks or HKLM.
+    $journal = "$base\lifecycle\Journal"
+    Assert-Throws { Initialize-UsbPolicyState $journal $false $false } 'scheduled sync cannot bootstrap'
+    Assert-Throws { Initialize-UsbPolicyState $journal $true $true } 'legacy bootstrap refused'
+    $state = Initialize-UsbPolicyState $journal $true $false
+    Assert-True $state.Active 'explicit activation succeeds'
+    $state.Active = $false
+    Save-UsbJournal $journal $state
+    Assert-Throws { Initialize-UsbPolicyState $journal $false $false } 'inactive sync refused'
+    Assert-True (Initialize-UsbPolicyState $journal $true $false).Active 'explicit reactivation succeeds'
+    Assert-True ((Get-UsbExecutionMode 'C:\AR\engine.ps1' 'C:\Installed\engine.ps1' 'C:\AR\engine.ps1' $false) -eq 'Sync') 'AR runs sync'
+    Assert-Throws { Get-UsbExecutionMode 'C:\AR\engine.ps1' 'C:\Installed\engine.ps1' 'C:\AR\engine.ps1' $true } 'AR cannot activate'
+    Assert-True ((Get-UsbExecutionMode 'C:\Other\engine.ps1' 'C:\Installed\engine.ps1' 'C:\AR\engine.ps1' $false) -eq 'Install') 'external path installs'
+    Assert-True (Test-UsbSharedEngine $first.Value) 'current ownership marker accepted'
+    Assert-True (-not (Test-UsbSharedEngine 'legacy engine')) 'legacy self-update refused'
     Write-Host 'PASS: ownership regression tests' -ForegroundColor Green
 } finally {
     if (Test-Path -LiteralPath $base) { Remove-Item -LiteralPath $base -Recurse -Force }

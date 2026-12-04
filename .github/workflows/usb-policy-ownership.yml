@@ -1,0 +1,26 @@
+name: USB policy ownership tests
+on:
+  pull_request:
+    paths:
+      - 'usb-unauthorized/windows/**'
+      - '.github/workflows/usb-policy-ownership.yml'
+  push:
+    branches:
+      - 'fix/1-owned-usb-policy-cleanup'
+    paths:
+      - 'usb-unauthorized/windows/**'
+      - '.github/workflows/usb-policy-ownership.yml'
+permissions:
+  contents: read
+jobs:
+  registry-tests:
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        shell: [powershell, pwsh]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run isolated USB registry regression suite
+        shell: ${{ matrix.shell }}
+        run: ./usb-unauthorized/windows/test-usb-policy-ownership.ps1
